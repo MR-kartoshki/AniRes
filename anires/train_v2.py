@@ -236,8 +236,24 @@ def _update_ema(ema: torch.nn.Module, model: torch.nn.Module, decay: float) -> N
             eb.copy_(mb)
 
 
+def _atomic_torch_save(payload: dict, path: Path) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(payload, tmp)
+    tmp.replace(path)
+
+
 def _gpu_loss_scale_norm(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     return fidelity_loss(pred, target)
+
+
+def _to_device(t: torch.Tensor | np.ndarray, device: torch.device, channels_last: bool) -> torch.Tensor:
+    ten = t if torch.is_tensor(t) else torch.from_numpy(t)
+    if ten.ndim == 4 and ten.shape[-1] == 3:
+        ten = ten.permute(0, 3, 1, 2)
+    ten = ten.to(device, non_blocking=True)
+    if channels_last:
+        ten = ten.contiguous(memory_format=torch.channels_last)
+    return ten.float().div_(255.0)
 
 
 def main() -> None:
@@ -253,7 +269,14 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=86)
     parser.add_argument("--edge-rep", action="store_true")
     parser.add_argument("--ema-decay", type=float, default=0.999)
-    parser.add_argument("--compile", action="store_true")
+    parser.add_argument("--compile", action="store_true", help="Alias for --compile-mode default")
+    parser.add_argument(
+        "--compile-mode",
+        choices=("none", "default", "reduce-overhead"),
+        default="none",
+        help="torch.compile mode for the main generator forward/backward",
+    )
+    parser.add_argument("--channels-last", action="store_true", help="Use NHWC channels_last layout for model and batches")
     parser.add_argument("--online-manifest", type=Path, required=True)
     parser.add_argument("--corpus-root", type=Path, required=True)
     parser.add_argument("--eval-manifest", type=Path, required=True)
@@ -262,11 +285,33 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--crops-per-image", type=int, default=4)
     parser.add_argument("--prefetch", type=int, default=8)
+    parser.add_argument("--super-batch", type=int, default=0, help="Batch multiple crops into one ffmpeg call per worker")
     parser.add_argument("--tiled-codec", action="store_true")
     parser.add_argument("--fast-decode", action="store_true")
     parser.add_argument("--validate-every", type=int, default=2000)
     parser.add_argument("--log-every", type=int, default=500)
     parser.add_argument("--save-best", action="store_true")
+    parser.add_argument("--save-every", type=int, default=0, help="Save resumable latest.pt every N steps (0 disables)")
+    parser.add_argument("--init-from", type=Path, default=None, help="Initialize model & EMA weights from checkpoint")
+    parser.add_argument("--resume", type=Path, default=None, help="Resume full training state from checkpoint")
+    parser.add_argument(
+        "--loss-preset",
+        choices=("fidelity", "freq", "dists_lpips", "gan_dists"),
+        default="fidelity",
+        help="Loss formulation preset",
+    )
+    parser.add_argument("--perceptual-start-frac", type=float, default=0.0, help="Fraction of steps before enabling perceptual/freq loss")
+    parser.add_argument("--perceptual-ramp-steps", type=int, default=600, help="Linear ramp steps for perceptual/freq loss")
+    parser.add_argument("--perceptual-every", type=int, default=1, help="Run DISTS/LPIPS perceptual losses every N steps (fidelity+freq stay every step)")
+    parser.add_argument("--gan-every", type=int, default=1, help="Run PatchGAN G/D losses every N steps")
+    parser.add_argument("--fft-weight", type=float, default=-1.0, help="Override FFT log-amp weight (<0 uses preset default)")
+    parser.add_argument("--lap-weight", type=float, default=-1.0, help="Override Laplacian high-pass weight (<0 uses preset default)")
+    parser.add_argument("--dists-weight", type=float, default=-1.0, help="Override DISTS weight (<0 uses preset default)")
+    parser.add_argument("--lpips-weight", type=float, default=-1.0, help="Override LPIPS-VGG weight (<0 uses preset default)")
+    parser.add_argument("--gan-weight", type=float, default=-1.0, help="Override PatchGAN hinge G weight (<0 uses preset default)")
+    parser.add_argument("--gan-d-warmup-steps", type=int, default=300, help="Discriminator-only warmup steps before G adversarial grad")
+    parser.add_argument("--gan-ramp-steps", type=int, default=600, help="Linear ramp steps for G adversarial weight after warmup")
+    parser.add_argument("--gan-d-lr", type=float, default=1.5e-4, help="PatchGAN discriminator learning rate")
     parser.add_argument("--paired-dir", type=Path, default=None, help="Real paired LR/HR root (train/{lr,hr} or flat {LR,HR})")
     parser.add_argument("--paired-multi", action="store_true", help="Treat --paired-dir as external root with curated 2x multi-source mix")
     parser.add_argument("--paired-ratio", type=float, default=0.25, help="Probability of sampling a real paired batch")
@@ -310,18 +355,102 @@ def main() -> None:
         for s in scales
     }
 
+    compile_mode = args.compile_mode
+    if args.compile and compile_mode == "none":
+        compile_mode = "default"
+    if args.init_from is not None and args.resume is not None:
+        raise ValueError("Pass only one of --init-from or --resume")
+
     raw_model = build_v2_model(args.arch, scales=scales, edge_rep=args.edge_rep)
     cost = count_flops_and_params(raw_model, 1080, 1920, scale=scales[0])
     rf_lr, halo_lr = receptive_field_lr(raw_model)
     train_params = sum(p.numel() for p in raw_model.parameters())
-    raw_model = raw_model.to(device)
+    mem_fmt = torch.channels_last if args.channels_last else torch.contiguous_format
+    raw_model = raw_model.to(device=device, memory_format=mem_fmt)
     ema = copy.deepcopy(raw_model).eval()
     for p in ema.parameters():
         p.requires_grad_(False)
 
-    model = torch.compile(raw_model, mode="default") if args.compile else raw_model
+    start_step = 0
+    best_psnr = -1e9
+    best_metrics = {}
+    curve = []
+    resume_ckpt = None
+    if args.resume is not None:
+        resume_ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
+        raw_model.load_state_dict(resume_ckpt["model"])
+        ema.load_state_dict(resume_ckpt["ema"])
+        start_step = int(resume_ckpt["step"])
+        best_psnr = float(resume_ckpt.get("best_psnr", -1e9))
+        best_metrics = dict(resume_ckpt.get("best_metrics", {}))
+        curve = list(resume_ckpt.get("curve", []))
+    elif args.init_from is not None:
+        init_ckpt = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        sd = init_ckpt.get("ema", init_ckpt.get("model", init_ckpt))
+        raw_model.load_state_dict(sd)
+        ema.load_state_dict(sd)
+        print(f"Initialized weights from {args.init_from} (step={init_ckpt.get('step', '?')})")
+
+    model = torch.compile(raw_model, mode=compile_mode) if compile_mode != "none" else raw_model
+    aux_model = raw_model if compile_mode == "reduce-overhead" else model
     optimizer = torch.optim.AdamW(raw_model.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.0, fused=True)
     scheduler = _build_scheduler(optimizer, args.steps, args.warmup_steps, eta_min=1e-6)
+    if resume_ckpt is not None:
+        if "optimizer" in resume_ckpt:
+            optimizer.load_state_dict(resume_ckpt["optimizer"])
+        if "scheduler" in resume_ckpt:
+            scheduler.load_state_dict(resume_ckpt["scheduler"])
+        print(f"Resumed {args.run.name} from {args.resume} at step {start_step}/{args.steps} (best_psnr={best_psnr:.3f})")
+
+    # Perceptual / frequency / PatchGAN loss modules (kept outside torch.compile graph)
+    loss_preset = args.loss_preset
+    freq_loss_fn = None
+    dists_loss_fn = None
+    lpips_loss_fn = None
+    disc = None
+    d_opt = None
+    fft_w, lap_w, dists_w, lpips_w, gan_w = 0.0, 0.0, 0.0, 0.0, 0.0
+    if loss_preset == "freq":
+        fft_w, lap_w = 0.03, 0.05
+    elif loss_preset == "dists_lpips":
+        fft_w, dists_w, lpips_w = 0.015, 0.04, 0.012
+    elif loss_preset == "gan_dists":
+        dists_w, gan_w = 0.04, 0.004
+    if args.fft_weight >= 0.0:
+        fft_w = args.fft_weight
+    if args.lap_weight >= 0.0:
+        lap_w = args.lap_weight
+    if args.dists_weight >= 0.0:
+        dists_w = args.dists_weight
+    if args.lpips_weight >= 0.0:
+        lpips_w = args.lpips_weight
+    if args.gan_weight >= 0.0:
+        gan_w = args.gan_weight
+
+    if fft_w > 0.0 or lap_w > 0.0 or dists_w > 0.0 or lpips_w > 0.0 or gan_w > 0.0:
+        from .perceptual_losses import (
+            FrequencyLoss,
+            LightPatchDiscriminator,
+            TrainDISTS,
+            TrainLPIPS,
+            d_hinge_loss,
+            g_hinge_loss,
+        )
+        if fft_w > 0.0 or lap_w > 0.0:
+            freq_loss_fn = FrequencyLoss(fft_weight=fft_w, lap_weight=lap_w).to(device)
+        if dists_w > 0.0:
+            dists_loss_fn = TrainDISTS().to(device)
+        if lpips_w > 0.0:
+            lpips_loss_fn = TrainLPIPS().to(device)
+        if gan_w > 0.0:
+            disc = LightPatchDiscriminator().to(device)
+            d_opt = torch.optim.AdamW(disc.parameters(), lr=args.gan_d_lr, betas=(0.5, 0.99), weight_decay=0.0)
+            if resume_ckpt is not None and "disc" in resume_ckpt and resume_ckpt["disc"] is not None:
+                disc.load_state_dict(resume_ckpt["disc"])
+            if resume_ckpt is not None and "d_opt" in resume_ckpt and resume_ckpt["d_opt"] is not None:
+                d_opt.load_state_dict(resume_ckpt["d_opt"])
+
+    perc_start_step = int(args.steps * args.perceptual_start_frac)
 
     # One online loader per scale for homogeneous batches
     workers_each = max(1, args.workers // len(scales))
@@ -336,8 +465,10 @@ def main() -> None:
             workers_each,
             crops_per_image=args.crops_per_image,
             prefetch=args.prefetch,
+            start_step=start_step,
             tiled_codec=args.tiled_codec,
             fast_decode=args.fast_decode,
+            super_batch=args.super_batch,
         )
         for s in scales
     }
@@ -347,11 +478,24 @@ def main() -> None:
         from .external_data import default_2x_sources, paired_batch_iter, paired_sources_batch_iter
         if args.paired_multi and scales[0] == 2:
             paired_iter = paired_sources_batch_iter(
-                default_2x_sources(args.paired_dir), args.crop, args.batch, seed=args.seed + 99, scale=2
+                default_2x_sources(args.paired_dir),
+                args.crop,
+                args.batch,
+                seed=args.seed + 99,
+                scale=2,
+                workers=6,
+                crops_per_image=16,
             )
         else:
             paired_iter = paired_batch_iter(
-                args.paired_dir, args.crop, args.batch, seed=args.seed + 99, split="train", scale=scales[0]
+                args.paired_dir,
+                args.crop,
+                args.batch,
+                seed=args.seed + 99,
+                split="train",
+                scale=scales[0],
+                workers=6,
+                crops_per_image=16,
             )
     temporal_mode = args.temporal_mode
     if temporal_mode == "none" and args.temporal_dir is not None:
@@ -381,12 +525,10 @@ def main() -> None:
     temp_w_acc = 0.0
     temp_w_n = 0
 
-    curve = []
-    best_psnr = -1e9
-    best_metrics = {}
     t_start = time.perf_counter()
     t_train = 0.0
     loss_acc = 0.0
+    d_loss_acc = 0.0
     loss_n = 0
     seen_crops = 0
     seen_lr_pixels = 0
@@ -394,12 +536,14 @@ def main() -> None:
 
     print(
         f"=== RUN {args.run.name} | arch={args.arch} edge_rep={args.edge_rep} scales={scales} "
-        f"steps={args.steps} batch={args.batch} crop={args.crop} | "
-        f"train_p={train_params:,} fold_p={cost['folded_params']:,} GFLOP(2x)={cost['gflops']} RF={rf_lr} ==="
+        f"steps={start_step}->{args.steps} batch={args.batch} crop={args.crop} loss={loss_preset} "
+        f"nhwc={args.channels_last} compile={compile_mode} sb={args.super_batch} | "
+        f"train_p={train_params:,} fold_p={cost['folded_params']:,} GFLOP(2x)={cost['gflops']} RF={rf_lr} ===",
+        flush=True,
     )
 
     try:
-        for step in range(1, args.steps + 1):
+        for step in range(start_step + 1, args.steps + 1):
             s = scales[(step - 1) % len(scales)]
             use_paired = paired_iter is not None and s == scales[0] and mix_rng.random() < args.paired_ratio
             if use_paired:
@@ -407,66 +551,126 @@ def main() -> None:
             else:
                 lr_raw, hr_raw = next(loaders[s])
             t0 = time.perf_counter()
-            lr_t = (lr_raw if torch.is_tensor(lr_raw) else torch.from_numpy(lr_raw)).to(device, non_blocking=True)
-            hr_t = (hr_raw if torch.is_tensor(hr_raw) else torch.from_numpy(hr_raw)).to(device, non_blocking=True)
-            if lr_t.ndim == 4 and lr_t.shape[-1] == 3:
-                lr_t = lr_t.permute(0, 3, 1, 2)
-                hr_t = hr_t.permute(0, 3, 1, 2)
-            lr_t = lr_t.float().div_(255.0)
-            hr_t = hr_t.float().div_(255.0)
+            lr_t = _to_device(lr_raw, device, args.channels_last)
+            hr_t = _to_device(hr_raw, device, args.channels_last)
 
             optimizer.zero_grad(set_to_none=True)
+            if compile_mode == "reduce-overhead":
+                torch.compiler.cudagraph_mark_step_begin()
             with torch.autocast(device.type, dtype=torch.bfloat16):
                 pred = model(lr_t, scale=s)
-                loss = _gpu_loss_scale_norm(pred.float(), hr_t)
-                if temporal_mode == "static" and temporal_iter is not None and static_temp_fn is not None and step % args.temporal_every == 0:
-                    lc_raw, la_raw, hc_raw = next(temporal_iter)
-                    lc_t = lc_raw.to(device, non_blocking=True).float().div_(255.0)
-                    la_t = la_raw.to(device, non_blocking=True).float().div_(255.0)
-                    hc_t = hc_raw.to(device, non_blocking=True).float().div_(255.0)
-                    pc = model(lc_t, scale=s).float()
-                    with torch.no_grad():
-                        pa = model(la_t, scale=s).float()
-                    t_loss = _gpu_loss_scale_norm(pc, hc_t) + args.temporal_weight * static_temp_fn(pc, pa, lc_t, la_t)
-                    loss = loss + 0.5 * t_loss
-                elif temporal_mode == "confidence" and conf_temp_fn is not None and step > temp_start_step and step % args.temporal_every == 0:
-                    ramp = min(1.0, max(0.0, (step - temp_start_step) / max(1, args.steps - temp_start_step)))
-                    lam_t = args.temporal_weight * ramp
-                    if lam_t > 0.0:
-                        if temporal_iter is not None and mix_rng.random() < 0.35:
-                            lc_raw, la_raw, hc_raw = next(temporal_iter)
-                            lc_t = lc_raw.to(device, non_blocking=True).float().div_(255.0)
-                            la_t = la_raw.to(device, non_blocking=True).float().div_(255.0)
-                            hc_t = hc_raw.to(device, non_blocking=True).float().div_(255.0)
-                            pc = model(lc_t, scale=s).float()
-                            with torch.no_grad():
-                                pa = model(la_t, scale=s).float()
-                                ref_c = F.interpolate(lc_t, size=pc.shape[-2:], mode="bicubic", align_corners=False).clamp_(0.0, 1.0)
-                                ref_a = F.interpolate(la_t, size=pa.shape[-2:], mode="bicubic", align_corners=False).clamp_(0.0, 1.0)
-                            c_loss, w_mean = conf_temp_fn(pc, pa, ref_c, ref_a, has_hr_pair=False)
-                            loss = loss + 0.25 * _gpu_loss_scale_norm(pc, hc_t) + lam_t * c_loss
-                        elif seq_temp_iter is not None:
-                            h0_raw, h1_raw = next(seq_temp_iter)
-                            h0_t = h0_raw.to(device, non_blocking=True).float().div_(255.0)
-                            h1_t = h1_raw.to(device, non_blocking=True).float().div_(255.0)
-                            l0_t = F.interpolate(h0_t, scale_factor=1.0 / s, mode="bicubic", align_corners=False, antialias=True).clamp_(0.0, 1.0)
-                            l1_t = F.interpolate(h1_t, scale_factor=1.0 / s, mode="bicubic", align_corners=False, antialias=True).clamp_(0.0, 1.0)
-                            noise_s = float(mix_rng.uniform(0.0, 0.01))
-                            if noise_s > 0.0:
-                                l0_t = (l0_t + torch.randn_like(l0_t) * noise_s).clamp_(0.0, 1.0)
-                                l1_t = (l1_t + torch.randn_like(l1_t) * noise_s).clamp_(0.0, 1.0)
-                            p0 = model(l0_t, scale=s).float()
-                            with torch.no_grad():
-                                p1 = model(l1_t, scale=s).float()
-                            c_loss, w_mean = conf_temp_fn(p0, p1, h0_t, h1_t, has_hr_pair=True)
-                            loss = loss + lam_t * c_loss
-                        temp_w_acc += w_mean
-                        temp_w_n += 1
+            pred_f = pred.float()
+            hr_f = hr_t.float()
+            loss = _gpu_loss_scale_norm(pred_f, hr_f)
+
+            # Perceptual / frequency loss schedule (outside autocast for FP32 FFT/reduction precision)
+            perc_active = step > perc_start_step
+            run_vgg = perc_active and (step % max(1, args.perceptual_every) == 0)
+            run_gan = perc_active and (step % max(1, args.gan_every) == 0)
+            disc_pred_crop = None
+            disc_hr_crop = None
+            if perc_active:
+                p_ramp = (
+                    min(1.0, (step - perc_start_step) / max(1, args.perceptual_ramp_steps))
+                    if args.perceptual_ramp_steps > 0
+                    else 1.0
+                )
+                if freq_loss_fn is not None:
+                    loss = loss + p_ramp * freq_loss_fn(pred_f, hr_f)
+                if run_vgg and dists_loss_fn is not None:
+                    loss = loss + (p_ramp * dists_w) * dists_loss_fn(pred_f, hr_f)
+                if run_vgg and lpips_loss_fn is not None:
+                    loss = loss + (p_ramp * lpips_w) * lpips_loss_fn(pred_f, hr_f)
+                if run_gan and disc is not None:
+                    dh, dw = pred_f.shape[-2], pred_f.shape[-1]
+                    if dh > 256 or dw > 256:
+                        ch, cw = min(dh, 256), min(dw, 256)
+                        y0 = int(torch.randint(0, dh - ch + 1, (1,), device=device).item())
+                        x0 = int(torch.randint(0, dw - cw + 1, (1,), device=device).item())
+                        disc_pred_crop = pred_f[..., y0 : y0 + ch, x0 : x0 + cw]
+                        disc_hr_crop = hr_f[..., y0 : y0 + ch, x0 : x0 + cw]
+                    else:
+                        disc_pred_crop = pred_f
+                        disc_hr_crop = hr_f
+                    if step > perc_start_step + args.gan_d_warmup_steps:
+                        g_step = step - (perc_start_step + args.gan_d_warmup_steps)
+                        g_ramp = min(1.0, g_step / max(1, args.gan_ramp_steps)) if args.gan_ramp_steps > 0 else 1.0
+                        for p in disc.parameters():
+                            p.requires_grad_(False)
+                        fake_for_g = disc(disc_pred_crop.clamp(0.0, 1.0))
+                        loss = loss + (g_ramp * gan_w) * g_hinge_loss(fake_for_g)
+
+            if temporal_mode == "static" and temporal_iter is not None and static_temp_fn is not None and step % args.temporal_every == 0:
+                lc_raw, la_raw, hc_raw = next(temporal_iter)
+                lc_t = _to_device(lc_raw, device, args.channels_last)
+                la_t = _to_device(la_raw, device, args.channels_last)
+                hc_t = _to_device(hc_raw, device, args.channels_last)
+                with torch.autocast(device.type, dtype=torch.bfloat16):
+                    pc = aux_model(lc_t, scale=s).float()
+                with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16):
+                    pa = aux_model(la_t, scale=s).float()
+                t_loss = _gpu_loss_scale_norm(pc, hc_t.float()) + args.temporal_weight * static_temp_fn(pc, pa, lc_t.float(), la_t.float())
+                loss = loss + 0.5 * t_loss
+            elif temporal_mode == "confidence" and conf_temp_fn is not None and step > temp_start_step and step % args.temporal_every == 0:
+                ramp = min(1.0, max(0.0, (step - temp_start_step) / max(1, args.steps - temp_start_step)))
+                lam_t = args.temporal_weight * ramp
+                if lam_t > 0.0:
+                    if temporal_iter is not None and mix_rng.random() < 0.35:
+                        lc_raw, la_raw, hc_raw = next(temporal_iter)
+                        lc_t = _to_device(lc_raw, device, args.channels_last)
+                        la_t = _to_device(la_raw, device, args.channels_last)
+                        hc_t = _to_device(hc_raw, device, args.channels_last)
+                        with torch.autocast(device.type, dtype=torch.bfloat16):
+                            pc = aux_model(lc_t, scale=s).float()
+                        with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16):
+                            pa = aux_model(la_t, scale=s).float()
+                            ref_c = F.interpolate(lc_t.float(), size=pc.shape[-2:], mode="bicubic", align_corners=False).clamp_(0.0, 1.0)
+                            ref_a = F.interpolate(la_t.float(), size=pa.shape[-2:], mode="bicubic", align_corners=False).clamp_(0.0, 1.0)
+                        c_loss, w_mean = conf_temp_fn(pc, pa, ref_c, ref_a, has_hr_pair=False)
+                        loss = loss + 0.25 * _gpu_loss_scale_norm(pc, hc_t.float()) + lam_t * c_loss
+                    elif seq_temp_iter is not None:
+                        h0_raw, h1_raw = next(seq_temp_iter)
+                        h0_t = _to_device(h0_raw, device, args.channels_last)
+                        h1_t = _to_device(h1_raw, device, args.channels_last)
+                        l0_t = F.interpolate(h0_t, scale_factor=1.0 / s, mode="bicubic", align_corners=False, antialias=True).clamp_(0.0, 1.0)
+                        l1_t = F.interpolate(h1_t, scale_factor=1.0 / s, mode="bicubic", align_corners=False, antialias=True).clamp_(0.0, 1.0)
+                        noise_s = float(mix_rng.uniform(0.0, 0.01))
+                        if noise_s > 0.0:
+                            l0_t = (l0_t + torch.randn_like(l0_t) * noise_s).clamp_(0.0, 1.0)
+                            l1_t = (l1_t + torch.randn_like(l1_t) * noise_s).clamp_(0.0, 1.0)
+                        if args.channels_last:
+                            l0_t = l0_t.contiguous(memory_format=torch.channels_last)
+                            l1_t = l1_t.contiguous(memory_format=torch.channels_last)
+                        with torch.autocast(device.type, dtype=torch.bfloat16):
+                            p0 = aux_model(l0_t, scale=s).float()
+                        with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16):
+                            p1 = aux_model(l1_t, scale=s).float()
+                        c_loss, w_mean = conf_temp_fn(p0, p1, h0_t.float(), h1_t.float(), has_hr_pair=True)
+                        loss = loss + lam_t * c_loss
+                    temp_w_acc += w_mean
+                    temp_w_n += 1
+
             if not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite loss at step {step} (scale={s}): {loss.item()}")
             loss.backward()
             torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
             optimizer.step()
+
+            # Discriminator step runs after G step using detached predictions
+            if disc is not None and d_opt is not None and perc_active and disc_hr_crop is not None and disc_pred_crop is not None:
+                for p in disc.parameters():
+                    p.requires_grad_(True)
+                d_opt.zero_grad(set_to_none=True)
+                real_logits = disc(disc_hr_crop)
+                fake_logits = disc(disc_pred_crop.detach().clamp(0.0, 1.0))
+                d_loss = d_hinge_loss(real_logits, fake_logits)
+                if not torch.isfinite(d_loss):
+                    raise RuntimeError(f"Non-finite d_loss at step {step}: {d_loss.item()}")
+                d_loss.backward()
+                torch.nn.utils.clip_grad_norm_(disc.parameters(), 1.0)
+                d_opt.step()
+                d_loss_acc += float(d_loss.item())
+
             scheduler.step()
             _update_ema(ema, raw_model, args.ema_decay if step > 50 else 0.9)
             t_train += time.perf_counter() - t0
@@ -481,10 +685,12 @@ def main() -> None:
             if step % args.log_every == 0 or step == args.steps:
                 cps = seen_crops / max(time.perf_counter() - t_start, 1e-6)
                 avg_l = loss_acc / max(loss_n, 1)
-                loss_acc, loss_n = 0.0, 0
+                d_str = f" d_loss={d_loss_acc / max(loss_n, 1):.4f}" if disc is not None else ""
+                loss_acc, d_loss_acc, loss_n = 0.0, 0.0, 0
                 print(
-                    f"  step {step:>6}/{args.steps} | scale={s}x loss={avg_l:.5f} "
-                    f"lr={optimizer.param_groups[0]['lr']:.2e} cps={cps:.1f}"
+                    f"  step {step:>6}/{args.steps} | scale={s}x loss={avg_l:.5f}{d_str} "
+                    f"lr={optimizer.param_groups[0]['lr']:.2e} cps={cps:.1f}",
+                    flush=True,
                 )
 
             if step % args.validate_every == 0 or step == args.steps:
@@ -501,16 +707,17 @@ def main() -> None:
                     + (f" phase={v['phase_shift_mae']:.5f}" if step == args.steps else "")
                     for k, v in ev.items()
                 )
-                print(f"  [VAL step {step}] {summary_str}")
+                print(f"  [VAL step {step}] {summary_str}", flush=True)
                 if primary > best_psnr:
                     best_psnr = primary
                     best_metrics = ev
                     if args.save_best:
-                        torch.save(
+                        _atomic_torch_save(
                             {
                                 "arch": args.arch,
                                 "edge_rep": args.edge_rep,
                                 "scales": scales,
+                                "loss_preset": loss_preset,
                                 "step": step,
                                 "ema": ema.state_dict(),
                                 "model": raw_model.state_dict(),
@@ -518,6 +725,27 @@ def main() -> None:
                             },
                             args.run / "best.pt",
                         )
+
+            if args.save_every > 0 and (step % args.save_every == 0 or step == args.steps):
+                _atomic_torch_save(
+                    {
+                        "arch": args.arch,
+                        "edge_rep": args.edge_rep,
+                        "scales": scales,
+                        "loss_preset": loss_preset,
+                        "step": step,
+                        "model": raw_model.state_dict(),
+                        "ema": ema.state_dict(),
+                        "optimizer": optimizer.state_dict(),
+                        "scheduler": scheduler.state_dict(),
+                        "disc": disc.state_dict() if disc is not None else None,
+                        "d_opt": d_opt.state_dict() if d_opt is not None else None,
+                        "best_psnr": best_psnr,
+                        "best_metrics": best_metrics,
+                        "curve": curve,
+                    },
+                    args.run / "latest.pt",
+                )
     finally:
         for gen in loaders.values():
             gen.close()
@@ -548,7 +776,20 @@ def main() -> None:
         "crop": args.crop,
         "lr": args.lr,
         "seed": args.seed,
-        "compile": args.compile,
+        "compile": compile_mode != "none",
+        "compile_mode": compile_mode,
+        "channels_last": bool(args.channels_last),
+        "super_batch": args.super_batch,
+        "loss_preset": loss_preset,
+        "perceptual_every": max(1, args.perceptual_every),
+        "gan_every": max(1, args.gan_every),
+        "loss_weights": {
+            "fft": fft_w,
+            "lap": lap_w,
+            "dists": dists_w,
+            "lpips": lpips_w,
+            "gan": gan_w,
+        },
         "paired_ratio": args.paired_ratio if args.paired_dir else 0.0,
         "paired_multi": bool(args.paired_multi),
         "temporal_mode": temporal_mode,

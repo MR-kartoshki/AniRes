@@ -158,8 +158,8 @@ def paired_sources_batch_iter(
     batch: int,
     seed: int = 86,
     scale: int = 2,
-    workers: int = 4,
-    crops_per_image: int = 8,
+    workers: int = 6,
+    crops_per_image: int = 16,
     prefetch: int = 8,
 ):
     """Weighted multi-source real-paired batch iterator with threaded prefetch & multi-crop reuse."""
@@ -188,28 +188,111 @@ def _degrade_pair_tensor_fast(hr_chw: torch.Tensor, scale: int, rng: np.random.G
     return lr
 
 
-def sequence_temporal_batch_iter(manifest_path: Path, corpus_root: Path, crop: int, batch: int, seed: int = 86, scale: int = 2):
-    """Yield aligned adjacent HR frame pairs (hr_t, hr_t1) from training sequences (excludes eval sets)."""
+def _prefetched_tuple_iter(
+    sample_fn,
+    batch: int,
+    seed: int,
+    workers: int = 2,
+    prefetch: int = 8,
+    crops_per_decode: int = 4,
+):
+    q: queue.Queue = queue.Queue(maxsize=prefetch)
+    stop = threading.Event()
+    pool_lock = threading.Lock()
+    pool: list[tuple[np.ndarray, ...]] = []
+    target_pool = max(batch * 3, crops_per_decode * 8)
+
+    def worker_fn(wid: int) -> None:
+        wrng = np.random.default_rng(seed + 1009 * (wid + 1))
+        while not stop.is_set():
+            items = sample_fn(wrng, crops_per_decode)
+            if not items:
+                continue
+            with pool_lock:
+                pool.extend(items)
+                if len(pool) > target_pool * 2:
+                    del pool[: len(pool) - target_pool * 2]
+            if len(pool) >= target_pool:
+                while not stop.is_set() and len(pool) >= target_pool:
+                    threading.Event().wait(0.005)
+
+    def batcher_fn() -> None:
+        brng = np.random.default_rng(seed + 7919)
+        while not stop.is_set():
+            with pool_lock:
+                if len(pool) < batch:
+                    ready = None
+                else:
+                    idxs = brng.choice(len(pool), size=batch, replace=False)
+                    idx_set = set(idxs.tolist())
+                    ready = [pool[i] for i in idxs]
+                    pool[:] = [item for i, item in enumerate(pool) if i not in idx_set]
+            if ready is None:
+                threading.Event().wait(0.005)
+                continue
+            n_parts = len(ready[0])
+            tensors = tuple(
+                torch.from_numpy(np.stack([item[k] for item in ready])).permute(0, 3, 1, 2)
+                for k in range(n_parts)
+            )
+            while not stop.is_set():
+                try:
+                    q.put(tensors, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+
+    threads = [threading.Thread(target=worker_fn, args=(i,), daemon=True) for i in range(workers)]
+    threads.append(threading.Thread(target=batcher_fn, daemon=True))
+    for t in threads:
+        t.start()
+    try:
+        while True:
+            yield q.get()
+    finally:
+        stop.set()
+        for t in threads:
+            try:
+                t.join(timeout=1.0)
+            except Exception:
+                pass
+
+
+def sequence_temporal_batch_iter(
+    manifest_path: Path,
+    corpus_root: Path,
+    crop: int,
+    batch: int,
+    seed: int = 86,
+    scale: int = 2,
+    workers: int = 2,
+    prefetch: int = 8,
+    crops_per_decode: int = 4,
+):
+    """Yield aligned adjacent HR frame pairs (hr_t, hr_t1) with threaded prefetch & multi-crop reuse."""
     rows = [json.loads(line) for line in manifest_path.read_text().splitlines() if line.strip()]
     seqs = [r["files"] for r in rows if len(r.get("files", [])) >= 2]
     if not seqs:
         raise RuntimeError(f"No multi-frame sequences in {manifest_path}")
-    rng = np.random.default_rng(seed)
     crop_hr = crop * scale
-    while True:
-        h0s, h1s = [], []
-        attempts = 0
-        while len(h0s) < batch and attempts < batch * 6:
-            attempts += 1
-            files = seqs[int(rng.integers(0, len(seqs)))]
-            i0 = int(rng.integers(0, len(files) - 1))
-            p0, p1 = corpus_root / files[i0], corpus_root / files[i0 + 1]
-            if not (p0.exists() and p1.exists()):
-                continue
-            a0 = np.asarray(Image.open(p0).convert("RGB"), dtype=np.uint8)
-            a1 = np.asarray(Image.open(p1).convert("RGB"), dtype=np.uint8)
-            if a0.shape != a1.shape or a0.shape[0] < crop_hr or a0.shape[1] < crop_hr:
-                continue
+
+    def sample_fn(rng: np.random.Generator, k: int) -> list[tuple[np.ndarray, np.ndarray]]:
+        files = seqs[int(rng.integers(0, len(seqs)))]
+        i0 = int(rng.integers(0, len(files) - 1))
+        p0, p1 = corpus_root / files[i0], corpus_root / files[i0 + 1]
+        if not (p0.exists() and p1.exists()):
+            return []
+        try:
+            with Image.open(p0) as im0, Image.open(p1) as im1:
+                a0 = np.asarray(im0.convert("RGB"), dtype=np.uint8)
+                a1 = np.asarray(im1.convert("RGB"), dtype=np.uint8)
+        except Exception:
+            return []
+        if a0.shape != a1.shape or a0.shape[0] < crop_hr or a0.shape[1] < crop_hr:
+            return []
+        n_crops = k if min(a0.shape[0], a0.shape[1]) >= crop_hr * 2 else 1
+        out: list[tuple[np.ndarray, np.ndarray]] = []
+        for _ in range(n_crops):
             y = int(rng.integers(0, a0.shape[0] - crop_hr + 1))
             x = int(rng.integers(0, a0.shape[1] - crop_hr + 1))
             c0 = a0[y : y + crop_hr, x : x + crop_hr]
@@ -220,13 +303,12 @@ def sequence_temporal_batch_iter(manifest_path: Path, corpus_root: Path, crop: i
                 c0, c1 = np.rot90(c0, turns), np.rot90(c1, turns)
             if flip:
                 c0, c1 = c0[:, ::-1], c1[:, ::-1]
-            h0s.append(np.ascontiguousarray(c0))
-            h1s.append(np.ascontiguousarray(c1))
-        if len(h0s) == batch:
-            yield (
-                torch.from_numpy(np.stack(h0s)).permute(0, 3, 1, 2),
-                torch.from_numpy(np.stack(h1s)).permute(0, 3, 1, 2),
-            )
+            out.append((np.ascontiguousarray(c0), np.ascontiguousarray(c1)))
+        return out
+
+    yield from _prefetched_tuple_iter(
+        sample_fn, batch, seed, workers=workers, prefetch=prefetch, crops_per_decode=crops_per_decode
+    )
 
 
 @torch.no_grad()
@@ -348,8 +430,8 @@ def paired_batch_iter(
     seed: int = 86,
     split: str = "train",
     scale: int = 2,
-    workers: int = 4,
-    crops_per_image: int = 8,
+    workers: int = 6,
+    crops_per_image: int = 16,
     prefetch: int = 8,
 ):
     pairs = paired_tile_keys(root, split=split)
@@ -373,21 +455,36 @@ def slayers_sequences(root: Path) -> list[tuple[Path, list[Path]]]:
     return seqs
 
 
-def slayers_temporal_batch_iter(root: Path, crop: int, batch: int, seed: int = 86, scale: int = 2):
-    """Yield (lr_center, lr_adj, hr_center) aligned uint8 CHW tensors for temporal consistency loss."""
+def slayers_temporal_batch_iter(
+    root: Path,
+    crop: int,
+    batch: int,
+    seed: int = 86,
+    scale: int = 2,
+    workers: int = 2,
+    prefetch: int = 8,
+    crops_per_decode: int = 4,
+):
+    """Yield (lr_center, lr_adj, hr_center) with threaded prefetch & multi-crop reuse."""
     seqs = slayers_sequences(root)
-    rng = np.random.default_rng(seed)
     n = len(seqs)
-    while True:
-        idxs = rng.integers(0, n, size=batch)
-        lc_list, la_list, hc_list = [], [], []
-        for idx in idxs:
-            hp, lrs = seqs[int(idx)]
-            adj_idx = 3 if rng.random() < 0.5 else 5  # Frame4 or Frame6 adjacent to Frame5
-            lr_c = np.asarray(Image.open(lrs[4]).convert("RGB"), dtype=np.uint8)
-            lr_a = np.asarray(Image.open(lrs[adj_idx]).convert("RGB"), dtype=np.uint8)
-            hr_c = np.asarray(Image.open(hp).convert("RGB"), dtype=np.uint8)
-            lh, lw = lr_c.shape[:2]
+
+    def sample_fn(rng: np.random.Generator, k: int) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        hp, lrs = seqs[int(rng.integers(0, n))]
+        adj_idx = 3 if rng.random() < 0.5 else 5  # Frame4 or Frame6 adjacent to Frame5
+        try:
+            with Image.open(lrs[4]) as ic, Image.open(lrs[adj_idx]) as ia, Image.open(hp) as ih:
+                lr_c = np.asarray(ic.convert("RGB"), dtype=np.uint8)
+                lr_a = np.asarray(ia.convert("RGB"), dtype=np.uint8)
+                hr_c = np.asarray(ih.convert("RGB"), dtype=np.uint8)
+        except Exception:
+            return []
+        lh, lw = lr_c.shape[:2]
+        if lh < crop or lw < crop or hr_c.shape[0] < lh * scale or hr_c.shape[1] < lw * scale:
+            return []
+        n_crops = k if min(lh, lw) >= crop * 2 else 1
+        out: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        for _ in range(n_crops):
             y = int(rng.integers(0, lh - crop + 1))
             x = int(rng.integers(0, lw - crop + 1))
             c0 = lr_c[y : y + crop, x : x + crop]
@@ -399,14 +496,12 @@ def slayers_temporal_batch_iter(root: Path, crop: int, batch: int, seed: int = 8
                 c0, c1, hc = np.rot90(c0, turns), np.rot90(c1, turns), np.rot90(hc, turns)
             if flip:
                 c0, c1, hc = c0[:, ::-1], c1[:, ::-1], hc[:, ::-1]
-            lc_list.append(np.ascontiguousarray(c0))
-            la_list.append(np.ascontiguousarray(c1))
-            hc_list.append(np.ascontiguousarray(hc))
-        yield (
-            torch.from_numpy(np.stack(lc_list)).permute(0, 3, 1, 2),
-            torch.from_numpy(np.stack(la_list)).permute(0, 3, 1, 2),
-            torch.from_numpy(np.stack(hc_list)).permute(0, 3, 1, 2),
-        )
+            out.append((np.ascontiguousarray(c0), np.ascontiguousarray(c1), np.ascontiguousarray(hc)))
+        return out
+
+    yield from _prefetched_tuple_iter(
+        sample_fn, batch, seed, workers=workers, prefetch=prefetch, crops_per_decode=crops_per_decode
+    )
 
 
 def static_temporal_loss(pred_c: torch.Tensor, pred_a: torch.Tensor, lr_c: torch.Tensor, lr_a: torch.Tensor) -> torch.Tensor:

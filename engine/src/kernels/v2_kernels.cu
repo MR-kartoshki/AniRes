@@ -75,6 +75,19 @@ __device__ __forceinline__ void mma_m16n8k16_f16_v2(
     );
 }
 
+__device__ __forceinline__ void mma_m16n8k16_f32_v2(
+    float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1, const float c[4]
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b0), "r"(b1),
+          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3])
+    );
+}
+
 __device__ __forceinline__ float fast_tanh_v2(float x) {
     float y;
     asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
@@ -528,8 +541,8 @@ __global__ void p2_stem_nhwc_kernel(
 // Tile: 8x16 = 128 px/CTA, BN=64, BK=32, 128 threads (4 warps).
 // SMEM: compute = 23,616 B, epilogue = 16,384 B (union -> 4 CTAs/SM on SM86).
 // ============================================================================
-template <bool APPLY_RELU>
-__global__ void __launch_bounds__(128, 4) conv3x3_tc_mma_sm80_kernel(
+template <bool APPLY_RELU, bool FP32_ACC = false>
+__global__ void __launch_bounds__(128, FP32_ACC ? 3 : 4) conv3x3_tc_mma_sm80_kernel(
     const __half* __restrict__ in_nhwc,   // [ch, cw, Cin]
     const __half* __restrict__ w_kio,     // [9, Cin, Cout]
     const __half* __restrict__ bias,      // [Cout]
@@ -573,7 +586,8 @@ __global__ void __launch_bounds__(128, 4) conv3x3_tc_mma_sm80_kernel(
     const int b_row = lane & 15;
     const int b_col = (lane >> 4) << 3;
 
-    uint32_t acc[2][8][2] = {};
+    uint32_t acc16[2][8][2] = {};
+    float acc32[2][8][4] = {};
     const uint4 zero4 = make_uint4(0, 0, 0, 0);
     const bool full_n = (oc_base + BN <= Cout);
 
@@ -643,10 +657,17 @@ __global__ void __launch_bounds__(128, 4) conv3x3_tc_mma_sm80_kernel(
                 ldmatrix_x4_trans_v2(b_k1, &s_w[cur][16 + b_row][n_off + b_col]);
                 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
-                    mma_m16n8k16_f16_v2(acc[r][np * 2],     a0[r], b_k0[0], b_k0[1], acc[r][np * 2]);
-                    mma_m16n8k16_f16_v2(acc[r][np * 2 + 1], a0[r], b_k0[2], b_k0[3], acc[r][np * 2 + 1]);
-                    mma_m16n8k16_f16_v2(acc[r][np * 2],     a1[r], b_k1[0], b_k1[1], acc[r][np * 2]);
-                    mma_m16n8k16_f16_v2(acc[r][np * 2 + 1], a1[r], b_k1[2], b_k1[3], acc[r][np * 2 + 1]);
+                    if constexpr (FP32_ACC) {
+                        mma_m16n8k16_f32_v2(acc32[r][np * 2],     a0[r], b_k0[0], b_k0[1], acc32[r][np * 2]);
+                        mma_m16n8k16_f32_v2(acc32[r][np * 2 + 1], a0[r], b_k0[2], b_k0[3], acc32[r][np * 2 + 1]);
+                        mma_m16n8k16_f32_v2(acc32[r][np * 2],     a1[r], b_k1[0], b_k1[1], acc32[r][np * 2]);
+                        mma_m16n8k16_f32_v2(acc32[r][np * 2 + 1], a1[r], b_k1[2], b_k1[3], acc32[r][np * 2 + 1]);
+                    } else {
+                        mma_m16n8k16_f16_v2(acc16[r][np * 2],     a0[r], b_k0[0], b_k0[1], acc16[r][np * 2]);
+                        mma_m16n8k16_f16_v2(acc16[r][np * 2 + 1], a0[r], b_k0[2], b_k0[3], acc16[r][np * 2 + 1]);
+                        mma_m16n8k16_f16_v2(acc16[r][np * 2],     a1[r], b_k1[0], b_k1[1], acc16[r][np * 2]);
+                        mma_m16n8k16_f16_v2(acc16[r][np * 2 + 1], a1[r], b_k1[2], b_k1[3], acc16[r][np * 2 + 1]);
+                    }
                 }
             }
 
@@ -669,8 +690,13 @@ __global__ void __launch_bounds__(128, 4) conv3x3_tc_mma_sm80_kernel(
         __half2* d1 = reinterpret_cast<__half2*>(&s_acc[(ly * TW + group + 8) * BN + c_off0]);
         #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
-            d0[nt * 4] = *reinterpret_cast<const __half2*>(&acc[r][nt][0]);
-            d1[nt * 4] = *reinterpret_cast<const __half2*>(&acc[r][nt][1]);
+            if constexpr (FP32_ACC) {
+                d0[nt * 4] = __floats2half2_rn(acc32[r][nt][0], acc32[r][nt][1]);
+                d1[nt * 4] = __floats2half2_rn(acc32[r][nt][2], acc32[r][nt][3]);
+            } else {
+                d0[nt * 4] = *reinterpret_cast<const __half2*>(&acc16[r][nt][0]);
+                d1[nt * 4] = *reinterpret_cast<const __half2*>(&acc16[r][nt][1]);
+            }
         }
     }
     __syncthreads();
@@ -1404,7 +1430,7 @@ void launch_v2_body_and_head(
                 );
             }
         }
-        conv3x3_tc_mma_sm80_kernel<false><<<grid_h, 128, conv_smem, stream>>>(
+        conv3x3_tc_mma_sm80_kernel<false, false><<<grid_h, 128, conv_smem, stream>>>(
             cur, w_head, b_head, nullptr, d_head, cw, ch, C, out_c_pad, gx, gy, swizzle_log2
         );
         // Copy result pointer expectation: head always reads `cur` into `d_head`

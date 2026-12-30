@@ -1,0 +1,263 @@
+{
+  "loader_bench": [
+    {
+      "workers": 8,
+      "cpi": 8,
+      "super_batch": 0,
+      "crops_per_sec": 1287.6,
+      "ms_per_batch": 24.9
+    },
+    {
+      "workers": 12,
+      "cpi": 16,
+      "super_batch": 128,
+      "crops_per_sec": 4788.0,
+      "ms_per_batch": 6.7
+    },
+    {
+      "workers": 16,
+      "cpi": 16,
+      "super_batch": 128,
+      "crops_per_sec": 5105.8,
+      "ms_per_batch": 6.3
+    }
+  ],
+  "gpu_bench": [
+    {
+      "scale": "2x",
+      "arch": "WSR-Exp64/128-B4-NoGate",
+      "batch": 32,
+      "crop": 128,
+      "mode": "eager_nhwc",
+      "crops_per_sec": 1191.8,
+      "ms_per_step": 26.85,
+      "peak_mb": 594.6
+    },
+    {
+      "scale": "2x",
+      "arch": "WSR-Exp64/128-B4-NoGate",
+      "batch": 32,
+      "crop": 128,
+      "mode": "compile_def_nhwc",
+      "crops_per_sec": 1306.9,
+      "ms_per_step": 24.49,
+      "peak_mb": 539.0
+    },
+    {
+      "scale": "2x",
+      "arch": "WSR-Exp64/128-B4-NoGate",
+      "batch": 32,
+      "crop": 128,
+      "mode": "compile_cg_nhwc",
+      "crops_per_sec": 1271.3,
+      "ms_per_step": 25.17,
+      "peak_mb": 539.1
+    },
+    {
+      "scale": "2x",
+      "arch": "WSR-Exp64/128-B4-NoGate",
+      "batch": 64,
+      "crop": 128,
+      "mode": "eager_nhwc",
+      "crops_per_sec": 1176.2,
+      "ms_per_step": 54.41,
+      "peak_mb": 1185.6
+    },
+    {
+      "scale": "2x",
+      "arch": "WSR-Exp64/128-B4-NoGate",
+      "batch": 64,
+      "crop": 128,
+      "mode": "compile_def_nhwc",
+      "crops_per_sec": 1302.6,
+      "ms_per_step": 49.13,
+      "peak_mb": 1071.4
+    },
+    {
+      "scale": "2x",
+      "arch": "WSR-Exp64/128-B4-NoGate",
+      "batch": 64,
+      "crop": 128,
+      "mode": "compile_cg_nhwc",
+      "crops_per_sec": 1218.0,
+      "ms_per_step": 52.55,
+      "peak_mb": 1068.6
+    },
+    {
+      "scale": "2x",
+      "arch": "WSR-Exp64/128-B4-NoGate",
+      "batch": 96,
+      "crop": 128,
+      "mode": "eager_nhwc",
+      "crops_per_sec": 1098.8,
+      "ms_per_step": 87.36,
+      "peak_mb": 1773.8
+    },
+    {
+      "scale": "2x",
+      "arch": "WSR-Exp64/128-B4-NoGate",
+      "batch": 96,
+      "crop": 128,
+      "mode": "compile_def_nhwc",
+      "crops_per_sec": 1221.8,
+      "ms_per_step": 78.58,
+      "peak_mb": 1600.9
+    },
+    {
+      "scale": "2x",
+      "arch": "WSR-Exp64/128-B4-NoGate",
+      "batch": 96,
+      "crop": 128,
+      "mode": "compile_cg_nhwc",
+      "crops_per_sec": 1217.2,
+      "ms_per_step": 78.87,
+      "peak_mb": 1598.2
+    },
+    {
+      "scale": "2x",
+      "arch": "WSR-Exp64/128-B4-NoGate",
+      "batch": 128,
+      "crop": 128,
+      "mode": "eager_nhwc",
+      "crops_per_sec": 1096.5,
+      "ms_per_step": 116.74,
+      "peak_mb": 2362.1
+    },
+    {
+      "scale": "2x",
+      "arch": "WSR-Exp64/128-B4-NoGate",
+      "batch": 128,
+      "crop": 128,
+      "mode": "compile_def_nhwc",
+      "crops_per_sec": 1218.6,
+      "ms_per_step": 105.04,
+      "peak_mb": 2130.5
+    },
+    {
+      "scale": "2x",
+      "arch": "WSR-Exp64/128-B4-NoGate",
+      "batch": 128,
+      "crop": 128,
+      "mode": "compile_cg_nhwc",
+      "crops_per_sec": 1209.8,
+      "ms_per_step": 105.8,
+      "peak_mb": 2127.7
+    },
+    {
+      "scale": "3x",
+      "arch": "WSR-Exp128/192-B3",
+      "batch": 32,
+      "crop": 128,
+      "mode": "eager_nhwc",
+      "crops_per_sec": 437.8,
+      "ms_per_step": 73.09,
+      "peak_mb": 1402.6
+    },
+    {
+      "scale": "3x",
+      "arch": "WSR-Exp128/192-B3",
+      "batch": 32,
+      "crop": 128,
+      "mode": "compile_def_nhwc",
+      "crops_per_sec": 487.3,
+      "ms_per_step": 65.66,
+      "peak_mb": 1301.9
+    },
+    {
+      "scale": "3x",
+      "arch": "WSR-Exp128/192-B3",
+      "batch": 32,
+      "crop": 128,
+      "mode": "compile_cg_nhwc",
+      "crops_per_sec": 494.4,
+      "ms_per_step": 64.73,
+      "peak_mb": 1299.1
+    },
+    {
+      "scale": "3x",
+      "arch": "WSR-Exp128/192-B3",
+      "batch": 64,
+      "crop": 128,
+      "mode": "eager_nhwc",
+      "crops_per_sec": 449.4,
+      "ms_per_step": 142.41,
+      "peak_mb": 2783.3
+    },
+    {
+      "scale": "3x",
+      "arch": "WSR-Exp128/192-B3",
+      "batch": 64,
+      "crop": 128,
+      "mode": "compile_def_nhwc",
+      "crops_per_sec": 504.2,
+      "ms_per_step": 126.94,
+      "peak_mb": 2581.9
+    },
+    {
+      "scale": "3x",
+      "arch": "WSR-Exp128/192-B3",
+      "batch": 64,
+      "crop": 128,
+      "mode": "compile_cg_nhwc",
+      "crops_per_sec": 500.9,
+      "ms_per_step": 127.77,
+      "peak_mb": 2575.3
+    },
+    {
+      "scale": "4x",
+      "arch": "WSR-Exp128/256-B4",
+      "batch": 32,
+      "crop": 128,
+      "mode": "eager_nhwc",
+      "crops_per_sec": 290.6,
+      "ms_per_step": 110.1,
+      "peak_mb": 2238.5
+    },
+    {
+      "scale": "4x",
+      "arch": "WSR-Exp128/256-B4",
+      "batch": 32,
+      "crop": 128,
+      "mode": "compile_def_nhwc",
+      "crops_per_sec": 288.4,
+      "ms_per_step": 110.94,
+      "peak_mb": 2104.7
+    },
+    {
+      "scale": "4x",
+      "arch": "WSR-Exp128/256-B4",
+      "batch": 32,
+      "crop": 128,
+      "mode": "compile_cg_nhwc",
+      "crops_per_sec": 286.3,
+      "ms_per_step": 111.78,
+      "peak_mb": 2097.6
+    },
+    {
+      "scale": "4x",
+      "arch": "WSR-Exp128/256-B4",
+      "batch": 64,
+      "crop": 128,
+      "mode": "eager_nhwc",
+      "error": "CUDA out of memory. Tried to allocate 192.00 MiB. GPU 0 has a total capacity of 7.67 GiB of which 294.69 MiB is free. Process 1762 has 89.96 MiB memory in use. Process 3922 has 186.44 MiB memory in use. Process 763453 has 176.28 MiB memory in use. Process 173230 has 78.90 MiB memory in use. Including non-PyTorch memory, this process has 5.62 GiB memory in use. Of the allocated memory 5.41 GiB is allocated by PyTorch, with 2.01 GiB allocated in private pools (e.g., CUDA Graphs), and 12.59 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)"
+    },
+    {
+      "scale": "4x",
+      "arch": "WSR-Exp128/256-B4",
+      "batch": 64,
+      "crop": 128,
+      "mode": "compile_def_nhwc",
+      "error": "CUDA out of memory. Tried to allocate 192.00 MiB. GPU 0 has a total capacity of 7.67 GiB of which 304.50 MiB is free. Process 1762 has 89.96 MiB memory in use. Process 3922 has 186.44 MiB memory in use. Process 763453 has 176.28 MiB memory in use. Process 173230 has 78.90 MiB memory in use. Including non-PyTorch memory, this process has 5.61 GiB memory in use. Of the allocated memory 5.26 GiB is allocated by PyTorch, with 2.01 GiB allocated in private pools (e.g., CUDA Graphs), and 161.81 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)"
+    },
+    {
+      "scale": "4x",
+      "arch": "WSR-Exp128/256-B4",
+      "batch": 64,
+      "crop": 128,
+      "mode": "compile_cg_nhwc",
+      "crops_per_sec": 283.5,
+      "ms_per_step": 225.76,
+      "peak_mb": 4153.9
+    }
+  ]
+}

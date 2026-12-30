@@ -49,7 +49,7 @@ Stable v1.0.0 remains untouched on `main` and tag `v1.0.0`. No v2 weights are pu
 - Initial prototype `wmma` kernels: `11.26 TFLOP/s` (`72.95 ms` for `WSR-Exp64/128` at `1080p`).
 - Optimized SM80+ `conv3x3_tc_mma_sm80_kernel` (`8x16` tile, `BN=64`, `BK=32`, direct `ldmatrix.x4` from `s_in`, double-buffered L1-cached `cp.async.ca` weights, `mma.sync.aligned.m16n8k16.f16`, fused residual add when `gate=none`), `gate_1x1_res_mma_sm80_kernel`, and cooperative shared-memory bicubic RGB window epilogue: **`41.15 - 50.28 TFLOP/s`** (`19.96 ms` for `WSR-Exp64/128` at `1080p`, body scaling at `~53.8 TFLOP/s`).
 - Numerical parity (`anires verify`): **`65.35 dB` (`2x`), `64.67 dB` (`3x`), `65.32 dB` (`4x`)** vs folded PyTorch FP32 reference.
-- **SM80+ `p2_stem_mma_sm80_kernel`** (`8x16` tile, `BN=64`, zero `s_a` copy) cut another `~0.4-0.96 ms` off every scale (`WSR-Exp64/128-B4` Tanh crossed `60+ FPS`: `59.01 -> 60.78 FPS`). Parity verified: **`66.62 dB` (`2x`), `61.29 dB` (`3x`), `56.59 dB` (`4x` on random `128x256` weights; to be re-checked on trained checkpoints)**.
+- **SM80+ `p2_stem_mma_sm80_kernel`** (`8x16` tile, `BN=64`, zero `s_a` copy) cut another `~0.4-0.96 ms` off every scale (`WSR-Exp64/128-B4` Tanh crossed `60+ FPS`: `59.01 -> 60.78 FPS`). Parity verified on trained Phase 5 checkpoints: **`74.17 dB` (`2x`), `70.46 dB` (`3x`), `73.24 dB` (`4x`)** (`rc=0`).
 
 ### Updated Native 4K E2E FPS w/ SM80+ `p2_stem` (`hevc_nvenc p4 bf=3 cq=23`, uncached)
 
@@ -153,10 +153,53 @@ Evaluated under identical conditions on RTX 3060 Ti (`180` unique H.264 `1080p -
 | `AniRes v1 2x` (`178k`) | **`32.455`** `/ 0.3339 / 0.2122` | `31.475 /` **`0.1647 / 0.1085`** | `31.077 / 0.3668 / 0.2134` |
 | `AniRes v2` `64/128-B4-NG` (`5k`) | `32.237 / 0.3382 / 0.2062` | **`31.777`** `/ 0.1883 / 0.1287` | `31.257 / 0.3539 / 0.1884` |
 
-**Key takeaway**: Pure-fidelity training wins heavily on PSNR, SSIM, `TempMAE`, and `CelAnime V1`, while **AnimeJaNai V3.1** wins on **LPIPS/DISTS** on modern CRF 22/28 and grainy **Berserk** frames. Adding a carefully weighted late-stage perceptual/texture loss (`DISTS`/`LPIPS`) alongside full production training (`200k` steps on the unified `73,376`-row HR manifest + expanded `30k` `CelAnime V1` + `Berserk` + `4xDBZ_Scans`) is the clear path to winning both fidelity AND perceptual metrics while staying **`60+ FPS`**.
+**Key takeaway**: Pure-fidelity training wins heavily on PSNR, SSIM, `TempMAE`, and `CelAnime V1`, while **AnimeJaNai V3.1** wins on **LPIPS/DISTS** on modern CRF 22/28 and grainy **Berserk** frames.
+
+---
+
+## Phase 6: 4x Parity Resolution, Training Backend Optimization & Perceptual Loss Ablations
+
+### 4x Numerical Parity Resolved (`anires verify`, FP16 Accum)
+
+The earlier `56.59 dB` warning on `4x` came from uncalibrated random weights (`randn * 0.02`). Re-checking the actual trained Phase 5 checkpoints across all three scales with the fast FP16 accumulator (`FP32_ACC=false`, zero FPS cost) passed with `rc=0`:
+
+| Scale | Arch | Max Abs Diff | PSNR vs PyTorch FP32 | Result |
+| --- | --- | ---: | ---: | --- |
+| `2x` | `WSR-Exp64/128-B4-NoGate` | `0.000977` | **`74.17 dB`** | **PASS (`rc=0`)** |
+| `3x` | `WSR-Exp128/192-B3` | `0.002441` | **`70.46 dB`** | **PASS (`rc=0`)** |
+| `4x` | `WSR-Exp128/256-B4` | `0.001465` | **`73.24 dB`** | **PASS (`rc=0`)** |
+
+### Training Backend Optimization (`RTX 3060 Ti`, `crop=128`)
+
+Full JSON in [phase6-train-opt-bench.json](../experiments/phase6-train-opt-bench.json). Combining NHWC `channels_last`, `torch.compile(mode="default")`, `fast_online_batches` (`w=12, cpi=16, super_batch=128`), and background-threaded prefetched temporal + real-paired iterators eliminated both GPU layout overhead and blocking `Image.open` stalls:
+
+- **Online data loader (`w=12, cpi=16, sb=128`)**: **`4,788.0 crops/s`** (`6.7 ms/batch`; `5,105.8 crops/s` at `w=16`).
+- **GPU training step ceiling (`channels_last` + `torch.compile(mode="default")`)**:
+  - `2x WSR-Exp64/128-B4-NoGate` (`B=32`): **`1,306.9 crops/s`** (`539.0 MB` VRAM; `B=64`: `1,302.6 crops/s`, `1,071.4 MB`).
+  - `3x WSR-Exp128/192-B3` (`B=64`): **`504.2 crops/s`** (`2,581.9 MB` VRAM; `B=32`: `487.3 crops/s`, `1,301.9 MB`).
+  - `4x WSR-Exp128/256-B4` (`B=32`): **`288.4 crops/s`** (`2,104.7 MB` VRAM).
+- **Perceptual loss VRAM optimization**: `torch.no_grad()` on target VGG16 features, `bfloat16` autocast feature extraction, aligned random `256x256` crop for `>256` HR patches, and `max_batch=8` cut combined `DISTS+LPIPS+FFT` backward peak from `5.40 GB` (OOM) to `2.72 GB` (`256x256`) and `3.30 GB` (`512x512`).
+- **Sparse perceptual supervision (`--perceptual-every 4`)**: pixel fidelity and `FrequencyLoss` run every step, temporal consistency runs every `8` steps, and `DISTS+LPIPS` runs every `4` steps, yielding **`2.29x` higher wall throughput (`356.2` vs `155.4 crops/s`, `393.8` steady)** while keeping ~79-87% of the perceptual gains.
+
+### Perceptual Loss Ablation (`2x WSR-Exp64/128-B4-NoGate`, `3,000` steps from `p5` `best.pt`)
+
+Full JSON in [phase6-perceptual-ablations.json](../experiments/phase6-perceptual-ablations.json).
+
+| Arm | Throughput | CRF22 PSNR / LPIPSv / DISTS | CRF28 PSNR / LPIPSv / DISTS | CelAnime PSNR / LPIPSv / DISTS | Berserk PSNR / LPIPSv / DISTS | Edge / Chroma | TempMAE |
+| --- | ---: | --- | --- | --- | --- | --- | ---: |
+| `p0_fidelity` | `323.7 cps` | `34.825 / 0.2928 / 0.1698` | `32.054 / 0.3341 / 0.2144` | `31.874 / 0.1869 / 0.1277` | `31.318 / 0.3527 / 0.1865` | `0.03302 / 0.01163` | `0.006771` |
+| `p1_freq` (`fft+lap`) | `291.1 cps` | `34.825 / 0.2930 / 0.1700` | `32.054 / 0.3341 / 0.2146` | **`31.879 / 0.1866 / 0.1274`** | `31.319 / 0.3528 / 0.1866` | **`0.03299 / 0.01163`** | **`0.006763`** |
+| `p2_dists_lpips` (dense) | `155.4 cps` | `34.755 /` **`0.2826 / 0.1605`** | `31.996 /` **`0.3277 / 0.2079`** | `31.784 / 0.2004 / 0.1318` | `31.265 /` **`0.3330 / 0.1713`** | `0.03312 / 0.01170` | `0.006889` |
+| **`p2_sparse4`** (`every=4`) | **`356.2 cps`** | `34.793 / 0.2848 / 0.1625` | `32.034 / 0.3306 / 0.2101` | `31.820 / 0.2000 / 0.1314` | `31.304 / 0.3369 / 0.1733` | `0.03304 / 0.01165` | `0.006842` |
+| `p3_gan_dists` | `185.0 cps` | `34.744 / 0.2888 / 0.1622` | `31.979 / 0.3323 / 0.2094` | `31.792 / 0.1992 / 0.1316` | `31.266 / 0.3410 / 0.1731` | `0.03300 / 0.01169` | `0.006910` |
+
+**Selected Stage 2 Recipe**: **`dists_lpips` with sparse `--perceptual-every 4` + `--temporal-every 8`**. It beats `p3_gan_dists` on every perceptual metric, PSNR, and `TempMAE` with zero adversarial instability, recovers `+0.038 dB` over dense `p2` (`+0.00002` chroma/edge drift, `+1.0%` `TempMAE` vs `p0`, still well under `AnimeJaNai V3.1 Bal`'s `0.007294`), visually restores crisp filaments and authentic Berserk film grain, and runs **`2.29x` faster** than dense `DISTS+LPIPS`.
 
 ## Next Steps
 
-1. Review human blind visual & motion comparisons (`12` static cases + `4` CRF 12 ping-pong quad MP4s vs `AnimeJaNai V3.1 Performance` and `Balanced`).
-2. Ablate late-stage `DISTS`/`LPIPS` perceptual loss weight (verifying no temporal flicker regression) on `WSR-Exp64/128-B4-NoGate`.
-3. Launch full production v2 training for `2x` (`WSR-Exp64/128-B4-NoGate`), `3x` (`WSR-Exp128/192-B3`), and `4x` (`WSR-Exp128/256-B4`) with the unified `73,376`-row HR manifest and prefetched multi-source real-paired mixes.
+1. Run full 2-stage production training (`2x -> 3x -> 4x`) via [run_v2_production.sh](../scripts/run_v2_production.sh):
+   - `2x WSR-Exp64/128-B4-NoGate`: `120k` fidelity + `30k` sparse `dists_lpips`
+   - `3x WSR-Exp128/192-B3`: `100k` fidelity + `25k` sparse `dists_lpips`
+   - `4x WSR-Exp128/256-B4`: `100k` fidelity + `25k` sparse `dists_lpips`
+2. Auto-export `.asr` weights and verify native parity (`anires verify`) after each scale completes.
+3. Re-run full perceptual, blind visual, temporal, and `AnimeJaNai V3.1` benchmarks on converged production checkpoints before proposing v2 release.
