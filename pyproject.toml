@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anires"
+version = "1.0.0"
+description = "Fast hardware-specialized anime super-resolution with a native C++20/CUDA inference engine"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "MR-kartoshki" }]
+dependencies = [
+    "numpy>=1.24",
+    "pillow>=10.0",
+    "torch>=2.2",
+]
+
+[project.urls]
+Homepage = "https://github.com/MR-kartoshki/AniRes"
+Repository = "https://github.com/MR-kartoshki/AniRes"
+Weights = "https://huggingface.co/MR-kartoshki/AniRes-v1"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+triton = [
+    "triton>=2.2",
+]
+safetensors = [
+    "safetensors>=0.4",
+]
+
+[project.scripts]
+anires-train = "anires.train:main"
+anires-export = "anires.export_asr:main"
+anires-eval = "anires.evaluate:main"
+
+[tool.setuptools.packages.find]
+include = ["anires*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = ["E501"]

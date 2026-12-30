@@ -1,0 +1,31 @@
+name: Engine CUDA Build CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: nvidia/cuda:12.8.1-devel-ubuntu24.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config g++ \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev
+
+      - name: Configure and build (Turing, Ampere, Ada, Blackwell)
+        run: |
+          cmake -S engine -B engine/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DANIRES_PORTABLE_CPU=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;100;120"
+          cmake --build engine/build -j

@@ -1,0 +1,35 @@
+# Build & artifacts
+engine/build/
+build/
+*.o
+*.a
+*.so
+*.cubin
+*.ptx
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+
+# Weights, reference tensors, and media (hosted separately on Hugging Face)
+*.pt
+*.pth
+*.onnx
+*.plan
+*.asr
+*.f16
+*.mp4
+*.mkv
+*.ts
+models/
+runs/
+private/
+
+# Benchmark outputs & local caches
+rtx-bench-results/
+anires-autotune-v1.json
+.DS_Store
