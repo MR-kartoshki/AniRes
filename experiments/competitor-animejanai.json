@@ -1,0 +1,122 @@
+{
+  "video_e2e_4k": [
+    {
+      "model": "2x_AnimeJaNai_HD_V3.1_Performance_SPANF3_b5f48_unshuffle_fp16.onnx",
+      "backend": "libaji-cuda-fp16",
+      "e2e_seconds": 2.417,
+      "e2e_fps": 74.47,
+      "stdout_tail": []
+    },
+    {
+      "model": "2x_AnimeJaNai_HD_V3.1_Balanced_SPANF3_b8f64_unshuffle_fp16.onnx",
+      "backend": "libaji-cuda-fp16",
+      "e2e_seconds": 4.874,
+      "e2e_fps": 36.93,
+      "stdout_tail": []
+    },
+    {
+      "model": "2x_AnimeJaNai_HD_V3.1Sharp1_Performance_SPANF3_b5f48_unshuffle_fp16.onnx",
+      "backend": "libaji-cuda-fp16",
+      "e2e_seconds": 2.404,
+      "e2e_fps": 74.86,
+      "stdout_tail": []
+    },
+    {
+      "model": "2x_AnimeJaNai_HD_V3.1Sharp1_Balanced_SPANF3_b8f64_unshuffle_fp16.onnx",
+      "backend": "libaji-cuda-fp16",
+      "e2e_seconds": 4.859,
+      "e2e_fps": 37.05,
+      "stdout_tail": []
+    }
+  ],
+  "frozen_val_2x": {
+    "2x_AnimeJaNai_HD_V3.1_Performance_SPANF3_b5f48_unshuffle_fp16.onnx": {
+      "rgb_psnr": 33.906,
+      "y_psnr": 36.3883,
+      "y_ssim": 0.93117,
+      "edge_mae": 0.033948,
+      "flat_grad_mae": 0.005569,
+      "chroma_mae": 0.012233,
+      "n_samples": 24
+    },
+    "2x_AnimeJaNai_HD_V3.1_Balanced_SPANF3_b8f64_unshuffle_fp16.onnx": {
+      "rgb_psnr": 33.9998,
+      "y_psnr": 36.4155,
+      "y_ssim": 0.93153,
+      "edge_mae": 0.03391,
+      "flat_grad_mae": 0.00542,
+      "chroma_mae": 0.012043,
+      "n_samples": 24
+    },
+    "2x_AnimeJaNai_HD_V3.1Sharp1_Performance_SPANF3_b5f48_unshuffle_fp16.onnx": {
+      "rgb_psnr": 33.8442,
+      "y_psnr": 36.1362,
+      "y_ssim": 0.92796,
+      "edge_mae": 0.034813,
+      "flat_grad_mae": 0.005892,
+      "chroma_mae": 0.012063,
+      "n_samples": 24
+    },
+    "2x_AnimeJaNai_HD_V3.1Sharp1_Balanced_SPANF3_b8f64_unshuffle_fp16.onnx": {
+      "rgb_psnr": 33.9211,
+      "y_psnr": 36.2111,
+      "y_ssim": 0.92851,
+      "edge_mae": 0.034201,
+      "flat_grad_mae": 0.005816,
+      "chroma_mae": 0.011987,
+      "n_samples": 24
+    }
+  },
+  "celanime_val_2x": {
+    "2x_AnimeJaNai_HD_V3.1_Performance_SPANF3_b5f48_unshuffle_fp16.onnx": {
+      "rgb_psnr": 31.3603,
+      "y_psnr": 32.6527,
+      "y_ssim": 0.94022,
+      "edge_mae": 0.044236,
+      "chroma_mae": 0.011803,
+      "n_samples": 200
+    },
+    "2x_AnimeJaNai_HD_V3.1_Balanced_SPANF3_b8f64_unshuffle_fp16.onnx": {
+      "rgb_psnr": 31.4406,
+      "y_psnr": 32.6803,
+      "y_ssim": 0.9406,
+      "edge_mae": 0.044286,
+      "chroma_mae": 0.011596,
+      "n_samples": 200
+    },
+    "2x_AnimeJaNai_HD_V3.1Sharp1_Performance_SPANF3_b5f48_unshuffle_fp16.onnx": {
+      "rgb_psnr": 31.1593,
+      "y_psnr": 32.3219,
+      "y_ssim": 0.93644,
+      "edge_mae": 0.044768,
+      "chroma_mae": 0.011605,
+      "n_samples": 200
+    },
+    "2x_AnimeJaNai_HD_V3.1Sharp1_Balanced_SPANF3_b8f64_unshuffle_fp16.onnx": {
+      "rgb_psnr": 31.1808,
+      "y_psnr": 32.3255,
+      "y_ssim": 0.93516,
+      "edge_mae": 0.044848,
+      "chroma_mae": 0.011544,
+      "n_samples": 200
+    }
+  },
+  "temporal_eval_2x": {
+    "2x_AnimeJaNai_HD_V3.1_Performance_SPANF3_b5f48_unshuffle_fp16.onnx": {
+      "static_temporal_mae": 0.007313,
+      "n_seqs": 11
+    },
+    "2x_AnimeJaNai_HD_V3.1_Balanced_SPANF3_b8f64_unshuffle_fp16.onnx": {
+      "static_temporal_mae": 0.007294,
+      "n_seqs": 11
+    },
+    "2x_AnimeJaNai_HD_V3.1Sharp1_Performance_SPANF3_b5f48_unshuffle_fp16.onnx": {
+      "static_temporal_mae": 0.007442,
+      "n_seqs": 11
+    },
+    "2x_AnimeJaNai_HD_V3.1Sharp1_Balanced_SPANF3_b8f64_unshuffle_fp16.onnx": {
+      "static_temporal_mae": 0.007412,
+      "n_seqs": 11
+    }
+  }
+}

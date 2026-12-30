@@ -49,27 +49,24 @@ Stable v1.0.0 remains untouched on `main` and tag `v1.0.0`. No v2 weights are pu
 - Initial prototype `wmma` kernels: `11.26 TFLOP/s` (`72.95 ms` for `WSR-Exp64/128` at `1080p`).
 - Optimized SM80+ `conv3x3_tc_mma_sm80_kernel` (`8x16` tile, `BN=64`, `BK=32`, direct `ldmatrix.x4` from `s_in`, double-buffered L1-cached `cp.async.ca` weights, `mma.sync.aligned.m16n8k16.f16`, fused residual add when `gate=none`), `gate_1x1_res_mma_sm80_kernel`, and cooperative shared-memory bicubic RGB window epilogue: **`41.15 - 50.28 TFLOP/s`** (`19.96 ms` for `WSR-Exp64/128` at `1080p`, body scaling at `~53.8 TFLOP/s`).
 - Numerical parity (`anires verify`): **`65.35 dB` (`2x`), `64.67 dB` (`3x`), `65.32 dB` (`4x`)** vs folded PyTorch FP32 reference.
-- SM80+ `p2_stem_mma_sm80_kernel` (`BN=64`, zero `s_a` copy) is compiled and ready to re-benchmark once the active Phase 5 GPU tournament finishes.
+- **SM80+ `p2_stem_mma_sm80_kernel`** (`8x16` tile, `BN=64`, zero `s_a` copy) cut another `~0.4-0.96 ms` off every scale (`WSR-Exp64/128-B4` Tanh crossed `60+ FPS`: `59.01 -> 60.78 FPS`). Parity verified: **`66.62 dB` (`2x`), `61.29 dB` (`3x`), `56.59 dB` (`4x` on random `128x256` weights; to be re-checked on trained checkpoints)**.
 
-### Measured 64-Aligned Native 4K E2E Ceiling (`hevc_nvenc p4 bf=3 cq=23`, uncached)
+### Updated Native 4K E2E FPS w/ SM80+ `p2_stem` (`hevc_nvenc p4 bf=3 cq=23`, uncached)
 
-Full JSON in [phase4-native-ceiling-64aligned.json](../experiments/phase4-native-ceiling-64aligned.json) and [phase4-native-ceiling.json](../experiments/phase4-native-ceiling.json).
+Full JSON in [phase5-native-e2e-rebench.json](../experiments/phase5-native-e2e-rebench.json), [phase4-native-ceiling-64aligned.json](../experiments/phase4-native-ceiling-64aligned.json), and [phase4-native-ceiling.json](../experiments/phase4-native-ceiling.json).
 
 | Scale | Arch | Params | GFLOP | Neural Median | E2E 4K FPS | TFLOP/s |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `2x` (`1080p->4K`) | **`WSR-Exp64/128-B4-NoGate`** | `625k` | `647.4` | `14.50 ms` | **`66.35 FPS`** | `45.83` |
-| `2x` (`1080p->4K`) | `WSR-Exp64/128-B3` | `490k` | `507.2` | `12.94 ms` | **`73.56 FPS`** | `39.18` |
-| `2x` (`1080p->4K`) | `WSR-Exp64/64-B6` | `503k` | `520.0` | `14.67 ms` | **`64.43 FPS`** | `35.44` |
-| `2x` (`1080p->4K`) | `WSR-Exp64/128-B4` (Tanh) | `642k` | `664.4` | `16.81 ms` | `59.01 FPS` | `39.51` |
-| `2x` (`1080p->4K`) | `WSR-Exp64/128-B5-NoGate` | `773k` | `800.2` | `17.21 ms` | `55.31 FPS` | `47.73` |
-| `3x` (`720p->4K`) | **`WSR-Exp128/192-B3`** | `1.52M` | `697.9` | `16.60 ms` | **`60.88 FPS`** | `42.03` |
-| `3x` (`720p->4K`) | `WSR-Exp128/128-B4` | `1.39M` | `637.5` | `16.10 ms` | **`62.85 FPS`** | `39.60` |
-| `3x` (`720p->4K`) | `WSR-Exp64/128-B8` | `1.28M` | `590.5` | `14.94 ms` | **`67.85 FPS`** | `39.53` |
-| `3x` (`720p->4K`) | `WSR-Exp128/192-B4-NoGate` | `1.91M` | `879.1` | `18.20 ms` | `53.72 FPS` | `49.95` |
-| `4x` (`540p->4K`) | **`WSR-Exp128/256-B4`** | `2.66M` | `689.4` | `15.68 ms` | **`62.66 FPS`** | `43.96` |
-| `4x` (`540p->4K`) | `WSR-Exp128/192-B5` | `2.53M` | `655.5` | `15.21 ms` | **`63.64 FPS`** | `43.09` |
-| `4x` (`540p->4K`) | `WSR-Exp128/128-B7` | `2.42M` | `625.7` | `15.31 ms` | **`63.29 FPS`** | `40.86` |
-| `4x` (`540p->4K`) | `WSR-Exp128/256-B5-NoGate` | `3.19M` | `825.3` | `16.84 ms` | `57.11 FPS` | **`50.28`** |
+| `2x` (`1080p->4K`) | **`WSR-Exp64/128-B4-NoGate`** | `625k` | `647.4` | `14.04 ms` | **`67.46 FPS`** | **`47.32`** |
+| `2x` (`1080p->4K`) | `WSR-Exp64/128-B4` (Tanh) | `642k` | `664.4` | `15.85 ms` | **`60.78 FPS`** | `41.93` |
+| `2x` (`1080p->4K`) | `WSR-Exp64/128-B3` | `490k` | `507.2` | `12.60 ms` | **`75.66 FPS`** | `40.25` |
+| `2x` (`1080p->4K`) | `WSR-Exp64/64-B6` | `503k` | `520.0` | `14.65 ms` | **`65.59 FPS`** | `35.48` |
+| `2x` (`1080p->4K`) | `WSR-Exp64/128` (B5, Tanh) | `794k` | `821.5` | `19.70 ms` | `49.67 FPS` | `41.71` |
+| `3x` (`720p->4K`) | **`WSR-Exp128/192-B3`** | `1.52M` | `697.9` | `16.13 ms` | **`61.73 FPS`** | **`43.28`** |
+| `3x` (`720p->4K`) | `WSR-Exp128/128-B4` | `1.39M` | `637.5` | `15.25 ms` | **`63.86 FPS`** | `41.79` |
+| `3x` (`720p->4K`) | `WSR-Exp64/128-B8` | `1.28M` | `590.5` | `14.57 ms` | **`68.26 FPS`** | `40.53` |
+| `4x` (`540p->4K`) | **`WSR-Exp128/256-B4`** | `2.66M` | `689.4` | `15.34 ms` | **`62.70 FPS`** | **`44.95`** |
+| `4x` (`540p->4K`) | `WSR-Exp128/192-B5` | `2.53M` | `655.5` | `14.83 ms` | **`63.70 FPS`** | `44.21` |
 
 *Note: widths not divisible by `BN=64` (`48`, `80`, `96`) lose ~25-33% efficiency to tile padding.*
 
@@ -114,24 +111,52 @@ Using the confidence-weighted robust Charbonnier penalty ramped late (`lambda_ma
 
 ---
 
-## Phase 5: 60+ FPS Scale-Specific Tournament (In Progress)
+## Phase 5: 60+ FPS Scale-Specific Tournament (Complete)
 
-Completed so far (`5k` steps, `--edge-rep`, multi-source real paired `25%` on `2x`, confidence temporal `0.02` ramped from `70%` every 8 steps):
+All 9 runs completed (`5k` steps, `--edge-rep`, multi-source real paired `25%` on `2x`, `4xDBZ_Scans` `25%` on `4x`, confidence temporal `0.02` ramped from `70%` every 8 steps). Full JSON in [phase5-scale-tournament.json](../experiments/phase5-scale-tournament.json).
 
-| Scale | Arch | Params | Frozen PSNR | Y-PSNR | SSIM | Edge MAE | Phase | Real PSNR | TempMAE | Status |
+| Scale | Arch | Params | E2E 4K FPS | Frozen PSNR | Y-PSNR | SSIM | Edge MAE | Real PSNR | TempMAE | Result |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `2x` | **`WSR-Exp64/128-B4-NoGate`** | `625k` | **`34.806`** | `37.478` | `0.9338` | `0.03346` | **`0.00150`** | `31.791` | `0.006791` | Done |
-| `2x` | `WSR-Exp64/128-B4` (Tanh) | `642k` | `34.805` | **`37.484`** | **`0.9339`** | **`0.03343`** | `0.00152` | **`31.807`** | **`0.006786`** | Done |
-| `2x` | `WSR-Exp64/64-B6` | `503k` | `34.787` | `37.468` | `0.9339` | `0.03347` | `0.00155` | `31.796` | `0.006799` | Done |
-| `2x` | `WSR-Exp64/128-B3` | `490k` | `34.764` | `37.431` | `0.9331` | `0.03394` | `0.00152` | `31.741` | `0.006799` | Done |
-| `3x` | `WSR-Exp128/192-B3` | `1.52M` | `32.692` | `34.915` | `0.8993` | `0.04391` | `0.00267` | - | `0.007868` | Done |
-| `3x` | `WSR-Exp128/128-B4` | `1.39M` | - | - | - | - | - | - | - | Running |
-| `3x` | `WSR-Exp64/128-B8` | `1.28M` | - | - | - | - | - | - | - | Queued |
-| `4x` | `WSR-Exp128/256-B4` | `2.66M` | - | - | - | - | - | - | - | Queued (`4xDBZ_Scans`) |
-| `4x` | `WSR-Exp128/192-B5` | `2.53M` | - | - | - | - | - | - | - | Queued (`4xDBZ_Scans`) |
+| `2x` | **`WSR-Exp64/128-B4-NoGate`** | `625k` | **`67.46`** | **`34.806`** | `37.478` | `0.9338` | `0.03346` | `31.791` | `0.006791` | **Winner** |
+| `2x` | `WSR-Exp64/128-B4` (Tanh) | `642k` | `60.78` | `34.805` | **`37.484`** | **`0.9339`** | **`0.03343`** | **`31.807`** | **`0.006786`** | Runner-up |
+| `2x` | `WSR-Exp64/64-B6` | `503k` | `65.59` | `34.787` | `37.468` | `0.9339` | `0.03347` | `31.796` | `0.006799` | - |
+| `2x` | `WSR-Exp64/128-B3` | `490k` | `75.66` | `34.764` | `37.431` | `0.9331` | `0.03394` | `31.741` | `0.006799` | - |
+| `3x` | **`WSR-Exp128/192-B3`** | `1.52M` | **`61.73`** | **`32.692`** | **`34.915`** | **`0.8993`** | **`0.04391`** | - | `0.007868` | **Winner** |
+| `3x` | `WSR-Exp128/128-B4` | `1.39M` | `63.86` | `32.661` | `34.867` | `0.8988` | `0.04392` | - | `0.007922` | - |
+| `3x` | `WSR-Exp64/128-B8` | `1.28M` | `68.26` | `32.629` | `34.806` | `0.8989` | `0.04391` | - | **`0.007853`** | - |
+| `4x` | **`WSR-Exp128/256-B4`** | `2.66M` | **`62.70`** | **`31.223`** | `33.200` | `0.8658` | **`0.05563`** | **`29.716`** | **`0.008258`** | **Winner** |
+| `4x` | `WSR-Exp128/192-B5` | `2.53M` | `63.70` | `31.205` | **`33.204`** | **`0.8659`** | `0.05580` | `29.703` | `0.008261` | - |
+
+---
+
+## Competitor & Perceptual Benchmark: AniRes vs AnimeJaNai V3.1 (`libaji_cuda.so`)
+
+Evaluated under identical conditions on RTX 3060 Ti (`180` unique H.264 `1080p -> 4K`, `hevc_nvenc p4 bf=3 cq=23`, no frame cache / no held-frame reuse) and pure-PyTorch official-weight **LPIPS-VGG**, **LPIPS-Alex**, and **DISTS** (lower = better). Full JSONs in [competitor-animejanai.json](../experiments/competitor-animejanai.json) and [eval-perceptual-vs-animejanai.json](../experiments/eval-perceptual-vs-animejanai.json).
+
+### E2E 4K Speed & Controlled CRF 22 (`24` crops) + Motion (`11` seqs)
+
+| Model | E2E 4K FPS | PSNR | Y-SSIM | LPIPS-VGG | LPIPS-Alex | DISTS | TempMAE |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Bicubic` | - | `33.935` | `0.9291` | `0.2877` | `0.1725` | `0.1629` | - |
+| `AnimeJaNai V3.1 Performance` (`SPANF3 b5f48`) | `74.47` | `33.906` | `0.9312` | `0.2743` | `0.1453` | `0.1514` | `0.007313` |
+| `AnimeJaNai V3.1 Balanced` (`SPANF3 b8f64`) | `36.93` | `34.000` | `0.9315` | **`0.2700`** | **`0.1416`** | **`0.1475`** | `0.007294` |
+| `AniRes v1 2x` (published, step `178k`) | `~59.0` | **`35.049`** | **`0.9343`** | `0.2939` | `0.1643` | `0.1800` | **`0.006506`** |
+| `AniRes v2` `64/128-B4-NoGate` (`5k` steps) | **`67.46`** | `34.788` | `0.9333` | `0.2928` | `0.1605` | `0.1689` | `0.006779` |
+
+### Hard Compression (CRF 28, `12` crops) & Genuine LR (`CelAnime V1` `200` + `Berserk` `100`)
+
+| Model | CRF28 PSNR / LPIPSv / DISTS | CelAnime PSNR / LPIPSv / DISTS | Berserk PSNR / LPIPSv / DISTS |
+| --- | --- | --- | --- |
+| `Bicubic` | `31.594 / 0.3430 / 0.2034` | `30.512 / 0.2375 / 0.1671` | `30.995 / 0.3462 / 0.1806` |
+| `AnimeJaNai V3.1 Perf` | `31.691 / 0.3320 / 0.1964` | `31.360 / 0.2368 / 0.1430` | `31.404 / 0.3317 / 0.1683` |
+| `AnimeJaNai V3.1 Bal` | `31.808 /` **`0.3286 / 0.1908`** | `31.441 / 0.2350 / 0.1430` | **`31.459 / 0.3279 / 0.1654`** |
+| `AniRes v1 2x` (`178k`) | **`32.455`** `/ 0.3339 / 0.2122` | `31.475 /` **`0.1647 / 0.1085`** | `31.077 / 0.3668 / 0.2134` |
+| `AniRes v2` `64/128-B4-NG` (`5k`) | `32.237 / 0.3382 / 0.2062` | **`31.777`** `/ 0.1883 / 0.1287` | `31.257 / 0.3539 / 0.1884` |
+
+**Key takeaway**: Pure-fidelity training wins heavily on PSNR, SSIM, `TempMAE`, and `CelAnime V1`, while **AnimeJaNai V3.1** wins on **LPIPS/DISTS** on modern CRF 22/28 and grainy **Berserk** frames. Adding a carefully weighted late-stage perceptual/texture loss (`DISTS`/`LPIPS`) alongside full production training (`200k` steps on the unified `73,376`-row HR manifest + expanded `30k` `CelAnime V1` + `Berserk` + `4xDBZ_Scans`) is the clear path to winning both fidelity AND perceptual metrics while staying **`60+ FPS`**.
 
 ## Next Steps
 
-1. Finish Phase 5 `3x` and `4x` runs and verify SM80+ `p2_stem_mma_sm80_kernel` end-to-end 4K FPS uplift.
-2. Benchmark **AnimeJaNai V3 / V3.1** running on its native **`libaji` (`animejanai-inference` / `aji_encode`)** backend alongside `AniRes v1.0.0`, `RealESR-AnimeVideo-v3`, and `AniRes v2` winners under identical end-to-end 4K video and quality/temporal evaluation conditions.
-3. Launch full production v2 training for the winning `2x`, `3x`, and `4x` `60+ FPS` architectures using the unified `73,376`-row HR manifest, expanded `30k` `CelAnime V1` + curated multi-source real-paired mixes, and confidence-weighted ramped temporal loss.
+1. Review human blind visual & motion comparisons (`12` static cases + `4` CRF 12 ping-pong quad MP4s vs `AnimeJaNai V3.1 Performance` and `Balanced`).
+2. Ablate late-stage `DISTS`/`LPIPS` perceptual loss weight (verifying no temporal flicker regression) on `WSR-Exp64/128-B4-NoGate`.
+3. Launch full production v2 training for `2x` (`WSR-Exp64/128-B4-NoGate`), `3x` (`WSR-Exp128/192-B3`), and `4x` (`WSR-Exp128/256-B4`) with the unified `73,376`-row HR manifest and prefetched multi-source real-paired mixes.

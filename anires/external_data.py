@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import queue
+import threading
 
 import numpy as np
 from PIL import Image
@@ -42,8 +44,125 @@ def default_2x_sources(ext_root: Path) -> list[dict]:
     ]
 
 
-def paired_sources_batch_iter(sources: list[dict], crop: int, batch: int, seed: int = 86, scale: int = 2):
-    """Weighted multi-source real-paired batch iterator with random aligned crops and D4 aug."""
+def _sample_paired_crops(
+    lp: Path, hp: Path, crop: int, scale: int, rng: np.random.Generator, max_crops: int = 8
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    try:
+        with Image.open(lp) as il, Image.open(hp) as ih:
+            lr_arr = np.asarray(il.convert("RGB"), dtype=np.uint8)
+            hr_arr = np.asarray(ih.convert("RGB"), dtype=np.uint8)
+    except Exception:
+        return []
+    lh, lw = lr_arr.shape[:2]
+    if lh < crop or lw < crop or hr_arr.shape[0] < lh * scale or hr_arr.shape[1] < lw * scale:
+        return []
+    # Amortize full-frame PNG decode cost across multiple random crops
+    n_crops = max_crops if min(lh, lw) >= crop * 2 else 1
+    out: list[tuple[np.ndarray, np.ndarray]] = []
+    for _ in range(n_crops):
+        y = int(rng.integers(0, lh - crop + 1))
+        x = int(rng.integers(0, lw - crop + 1))
+        lc = lr_arr[y : y + crop, x : x + crop]
+        hc = hr_arr[y * scale : (y + crop) * scale, x * scale : (x + crop) * scale]
+        turns = int(rng.integers(0, 4))
+        flip = bool(rng.random() < 0.5)
+        if turns:
+            lc = np.rot90(lc, turns)
+            hc = np.rot90(hc, turns)
+        if flip:
+            lc = lc[:, ::-1]
+            hc = hc[:, ::-1]
+        out.append((np.ascontiguousarray(lc), np.ascontiguousarray(hc)))
+    return out
+
+
+def _prefetched_paired_iter(
+    loaded: list[tuple[str, list[tuple[Path, Path]], float]],
+    crop: int,
+    batch: int,
+    seed: int,
+    scale: int,
+    workers: int = 4,
+    crops_per_image: int = 8,
+    prefetch: int = 8,
+):
+    weights = np.array([w for _, _, w in loaded], dtype=np.float64)
+    weights /= weights.sum()
+    q: queue.Queue = queue.Queue(maxsize=prefetch)
+    stop = threading.Event()
+    pool_lock = threading.Lock()
+    crop_pool: list[tuple[np.ndarray, np.ndarray]] = []
+    target_pool = max(batch * 4, crops_per_image * 16)
+
+    def worker_fn(wid: int) -> None:
+        wrng = np.random.default_rng(seed + 1009 * (wid + 1))
+        while not stop.is_set():
+            s_idx = int(wrng.choice(len(loaded), p=weights))
+            _, pairs, _ = loaded[s_idx]
+            lp, hp = pairs[int(wrng.integers(0, len(pairs)))]
+            crops = _sample_paired_crops(lp, hp, crop, scale, wrng, max_crops=crops_per_image)
+            if not crops:
+                continue
+            with pool_lock:
+                crop_pool.extend(crops)
+                # Trim if producers run far ahead
+                if len(crop_pool) > target_pool * 2:
+                    del crop_pool[: len(crop_pool) - target_pool * 2]
+            if len(crop_pool) >= target_pool:
+                # Let batcher drain the pool before over-producing
+                while not stop.is_set() and len(crop_pool) >= target_pool:
+                    threading.Event().wait(0.005)
+
+    def batcher_fn() -> None:
+        brng = np.random.default_rng(seed + 7919)
+        while not stop.is_set():
+            with pool_lock:
+                if len(crop_pool) < batch * 2:
+                    ready = None
+                else:
+                    idxs = brng.choice(len(crop_pool), size=batch, replace=False)
+                    idx_set = set(idxs.tolist())
+                    ready = [crop_pool[i] for i in idxs]
+                    crop_pool[:] = [item for i, item in enumerate(crop_pool) if i not in idx_set]
+            if ready is None:
+                threading.Event().wait(0.005)
+                continue
+            lr_t = torch.from_numpy(np.stack([c[0] for c in ready])).permute(0, 3, 1, 2)
+            hr_t = torch.from_numpy(np.stack([c[1] for c in ready])).permute(0, 3, 1, 2)
+            while not stop.is_set():
+                try:
+                    q.put((lr_t, hr_t), timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+
+    threads = [threading.Thread(target=worker_fn, args=(i,), daemon=True) for i in range(workers)]
+    threads.append(threading.Thread(target=batcher_fn, daemon=True))
+    for t in threads:
+        t.start()
+    try:
+        while True:
+            yield q.get()
+    finally:
+        stop.set()
+        for t in threads:
+            try:
+                t.join(timeout=1.0)
+            except Exception:
+                pass
+
+
+def paired_sources_batch_iter(
+    sources: list[dict],
+    crop: int,
+    batch: int,
+    seed: int = 86,
+    scale: int = 2,
+    workers: int = 4,
+    crops_per_image: int = 8,
+    prefetch: int = 8,
+):
+    """Weighted multi-source real-paired batch iterator with threaded prefetch & multi-crop reuse."""
     loaded: list[tuple[str, list[tuple[Path, Path]], float]] = []
     for src in sources:
         split = src.get("split", "train")
@@ -54,42 +173,9 @@ def paired_sources_batch_iter(sources: list[dict], crop: int, batch: int, seed: 
         if not pairs:
             raise RuntimeError(f"Source {src.get('name', src['path'])} yielded 0 pairs")
         loaded.append((src.get("name", str(src["path"])), pairs, float(src.get("weight", 1.0))))
-    weights = np.array([w for _, _, w in loaded], dtype=np.float64)
-    weights /= weights.sum()
-    rng = np.random.default_rng(seed)
-
-    while True:
-        src_choices = rng.choice(len(loaded), size=batch, p=weights)
-        lrs, hrs = [], []
-        for s_idx in src_choices:
-            _, pairs, _ = loaded[int(s_idx)]
-            for _attempt in range(8):
-                lp, hp = pairs[int(rng.integers(0, len(pairs)))]
-                lr_arr = np.asarray(Image.open(lp).convert("RGB"), dtype=np.uint8)
-                hr_arr = np.asarray(Image.open(hp).convert("RGB"), dtype=np.uint8)
-                lh, lw = lr_arr.shape[:2]
-                if lh < crop or lw < crop or hr_arr.shape[0] < lh * scale or hr_arr.shape[1] < lw * scale:
-                    continue
-                y = int(rng.integers(0, lh - crop + 1))
-                x = int(rng.integers(0, lw - crop + 1))
-                lc = lr_arr[y : y + crop, x : x + crop]
-                hc = hr_arr[y * scale : (y + crop) * scale, x * scale : (x + crop) * scale]
-                turns = int(rng.integers(0, 4))
-                flip = bool(rng.random() < 0.5)
-                if turns:
-                    lc = np.rot90(lc, turns)
-                    hc = np.rot90(hc, turns)
-                if flip:
-                    lc = lc[:, ::-1]
-                    hc = hc[:, ::-1]
-                lrs.append(np.ascontiguousarray(lc))
-                hrs.append(np.ascontiguousarray(hc))
-                break
-        if len(lrs) == batch:
-            yield (
-                torch.from_numpy(np.stack(lrs)).permute(0, 3, 1, 2),
-                torch.from_numpy(np.stack(hrs)).permute(0, 3, 1, 2),
-            )
+    yield from _prefetched_paired_iter(
+        loaded, crop, batch, seed, scale, workers=workers, crops_per_image=crops_per_image, prefetch=prefetch
+    )
 
 
 def _degrade_pair_tensor_fast(hr_chw: torch.Tensor, scale: int, rng: np.random.Generator) -> torch.Tensor:
@@ -255,39 +341,22 @@ def confidence_temporal_loss(
     return loss, float(w_p.mean().item())
 
 
-def paired_batch_iter(root: Path, crop: int, batch: int, seed: int = 86, split: str = "train", scale: int = 2):
+def paired_batch_iter(
+    root: Path,
+    crop: int,
+    batch: int,
+    seed: int = 86,
+    split: str = "train",
+    scale: int = 2,
+    workers: int = 4,
+    crops_per_image: int = 8,
+    prefetch: int = 8,
+):
     pairs = paired_tile_keys(root, split=split)
-    rng = np.random.default_rng(seed)
-    n = len(pairs)
-    while True:
-        idxs = rng.integers(0, n, size=batch)
-        lrs, hrs = [], []
-        for idx in idxs:
-            lp, hp = pairs[int(idx)]
-            lr_arr = np.asarray(Image.open(lp).convert("RGB"), dtype=np.uint8)
-            hr_arr = np.asarray(Image.open(hp).convert("RGB"), dtype=np.uint8)
-            lh, lw = lr_arr.shape[:2]
-            if lh < crop or lw < crop:
-                continue
-            y = int(rng.integers(0, lh - crop + 1))
-            x = int(rng.integers(0, lw - crop + 1))
-            lc = lr_arr[y : y + crop, x : x + crop]
-            hc = hr_arr[y * scale : (y + crop) * scale, x * scale : (x + crop) * scale]
-            turns = int(rng.integers(0, 4))
-            flip = bool(rng.random() < 0.5)
-            if turns:
-                lc = np.rot90(lc, turns)
-                hc = np.rot90(hc, turns)
-            if flip:
-                lc = lc[:, ::-1]
-                hc = hc[:, ::-1]
-            lrs.append(np.ascontiguousarray(lc))
-            hrs.append(np.ascontiguousarray(hc))
-        if len(lrs) == batch:
-            yield (
-                torch.from_numpy(np.stack(lrs)).permute(0, 3, 1, 2),
-                torch.from_numpy(np.stack(hrs)).permute(0, 3, 1, 2),
-            )
+    loaded = [(root.name, pairs, 1.0)]
+    yield from _prefetched_paired_iter(
+        loaded, crop, batch, seed, scale, workers=workers, crops_per_image=crops_per_image, prefetch=prefetch
+    )
 
 
 def slayers_sequences(root: Path) -> list[tuple[Path, list[Path]]]:

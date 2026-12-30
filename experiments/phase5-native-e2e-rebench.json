@@ -1,0 +1,166 @@
+{
+  "verify": [
+    {
+      "backend": "native-v2-p2-exp-mma-sm80-64x128b4",
+      "gpu_name": "NVIDIA GeForce RTX 3060 Ti",
+      "gpu_arch": "ampere",
+      "cc": "8.6",
+      "kernel": "wmma-v2-p2",
+      "precision": "fp16",
+      "swizzle_log2": 0,
+      "band_height": 0,
+      "l2_persist": false,
+      "scale": 2,
+      "macro_tile": 0,
+      "max_diff": 0.00293,
+      "mean_diff": 0.000331,
+      "psnr_db": 66.62,
+      "arch": "WSR-Exp64/128-B4",
+      "verify_rc": 0
+    },
+    {
+      "backend": "native-v2-p2-exp-mma-sm80-128x192b3",
+      "gpu_name": "NVIDIA GeForce RTX 3060 Ti",
+      "gpu_arch": "ampere",
+      "cc": "8.6",
+      "kernel": "wmma-v2-p2",
+      "precision": "fp16",
+      "swizzle_log2": 0,
+      "band_height": 0,
+      "l2_persist": false,
+      "scale": 3,
+      "macro_tile": 0,
+      "max_diff": 0.005615,
+      "mean_diff": 0.000611,
+      "psnr_db": 61.29,
+      "arch": "WSR-Exp128/192-B3",
+      "verify_rc": 0
+    },
+    {
+      "backend": "native-v2-p2-exp-mma-sm80-128x256b4",
+      "gpu_name": "NVIDIA GeForce RTX 3060 Ti",
+      "gpu_arch": "ampere",
+      "cc": "8.6",
+      "kernel": "wmma-v2-p2",
+      "precision": "fp16",
+      "swizzle_log2": 0,
+      "band_height": 0,
+      "l2_persist": false,
+      "scale": 4,
+      "macro_tile": 0,
+      "max_diff": 0.010498,
+      "mean_diff": 0.000957,
+      "psnr_db": 56.59,
+      "arch": "WSR-Exp128/256-B4",
+      "verify_rc": 2
+    }
+  ],
+  "e2e_rebench": {
+    "2x": [
+      {
+        "arch": "WSR-Exp64/128-B4",
+        "folded_params": 641904,
+        "gflops": 664.35,
+        "median_ms": 15.85,
+        "p95_ms": 16.72,
+        "neural_fps": 63.11,
+        "tflops": 41.93,
+        "e2e_fps": 60.78
+      },
+      {
+        "arch": "WSR-Exp64/128-B4-NoGate",
+        "folded_params": 625264,
+        "gflops": 647.36,
+        "median_ms": 14.04,
+        "p95_ms": 14.78,
+        "neural_fps": 71.23,
+        "tflops": 47.32,
+        "e2e_fps": 67.46
+      },
+      {
+        "arch": "WSR-Exp64/128",
+        "folded_params": 793712,
+        "gflops": 821.48,
+        "median_ms": 19.7,
+        "p95_ms": 20.33,
+        "neural_fps": 50.77,
+        "tflops": 41.71,
+        "e2e_fps": 49.67
+      },
+      {
+        "arch": "WSR-Exp64/128-B3",
+        "folded_params": 490096,
+        "gflops": 507.22,
+        "median_ms": 12.6,
+        "p95_ms": 13.27,
+        "neural_fps": 79.36,
+        "tflops": 40.25,
+        "e2e_fps": 75.66
+      },
+      {
+        "arch": "WSR-Exp64/64-B6",
+        "folded_params": 502768,
+        "gflops": 519.96,
+        "median_ms": 14.65,
+        "p95_ms": 15.38,
+        "neural_fps": 68.24,
+        "tflops": 35.48,
+        "e2e_fps": 65.59
+      }
+    ],
+    "3x": [
+      {
+        "arch": "WSR-Exp128/192-B3",
+        "folded_params": 1516076,
+        "gflops": 697.88,
+        "median_ms": 16.13,
+        "p95_ms": 16.7,
+        "neural_fps": 62.01,
+        "tflops": 43.28,
+        "e2e_fps": 61.73
+      },
+      {
+        "arch": "WSR-Exp128/128-B4",
+        "folded_params": 1385196,
+        "gflops": 637.48,
+        "median_ms": 15.25,
+        "p95_ms": 15.99,
+        "neural_fps": 65.55,
+        "tflops": 41.79,
+        "e2e_fps": 63.86
+      },
+      {
+        "arch": "WSR-Exp64/128-B8",
+        "folded_params": 1283756,
+        "gflops": 590.53,
+        "median_ms": 14.57,
+        "p95_ms": 15.15,
+        "neural_fps": 68.63,
+        "tflops": 40.53,
+        "e2e_fps": 68.26
+      }
+    ],
+    "4x": [
+      {
+        "arch": "WSR-Exp128/256-B4",
+        "folded_params": 2662208,
+        "gflops": 689.43,
+        "median_ms": 15.34,
+        "p95_ms": 15.9,
+        "neural_fps": 65.2,
+        "tflops": 44.95,
+        "e2e_fps": 62.7
+      },
+      {
+        "arch": "WSR-Exp128/192-B5",
+        "folded_params": 2531328,
+        "gflops": 655.46,
+        "median_ms": 14.83,
+        "p95_ms": 15.49,
+        "neural_fps": 67.45,
+        "tflops": 44.21,
+        "e2e_fps": 63.7
+      }
+    ]
+  }
+}
