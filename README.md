@@ -1,7 +1,29 @@
 # AniRes
 
 > [!NOTE]
-> **Branch `v2` (Active R&D)**: This branch hosts AniRes v2 development targeting maximum visual restoration quality at sustained **60+ FPS end-to-end 4K** on RTX 3060 Ti (`ASR2` `p=2` `WSR-Exp` engine, `41 - 50 TFLOP/s` native kernels, curated real-paired mixes, and confidence-weighted ramped temporal consistency). Follow live benchmarks and milestones in **[docs/V2_PROGRESS.md](docs/V2_PROGRESS.md)** and **[docs/V2_DESIGN.md](docs/V2_DESIGN.md)**. For the stable published v1.0.0 release, see branch `main` and tag `v1.0.0`.
+> **Branch `v2` (Active Development)**: This branch hosts AniRes v2 (`ASR2` `p=2` `WSR-Exp`, `41 - 50 TFLOP/s` SM80+ native CUDA kernels, curated real-paired mixes, confidence-weighted ramped temporal consistency, and sparse `DISTS+LPIPS` Stage 2 fine-tuning). **`2x` production training is complete and verified (`67.46 FPS` E2E 4K on RTX 3060 Ti).** `3x` and `4x` production runs are currently training. Follow live milestones in **[docs/V2_PROGRESS.md](docs/V2_PROGRESS.md)** and **[docs/V2_DESIGN.md](docs/V2_DESIGN.md)**. For the stable published v1.0.0 release, see branch `main` and tag `v1.0.0`.
+
+## AniRes v2 `2x` Preview Benchmarks (RTX 3060 Ti, `1080p -> 4K`)
+
+`WSR-Exp64/128-B4-NoGate` (`625k` folded params, `1.2 MB` FP16 `.asr`, `65.97 dB` native parity vs PyTorch FP32). All speeds measured uncached on RTX 3060 Ti (`hevc_nvenc p4 bf=3 cq=23`, no held-frame reuse). Perceptual metrics use official-weight **LPIPS-VGG** and **DISTS** (lower is better).
+
+| Model | E2E 4K FPS | CRF22 PSNR / LPIPSv / DISTS | CRF28 PSNR / LPIPSv / DISTS | CelAnime V1 PSNR / LPIPSv / DISTS | Berserk PSNR / LPIPSv / DISTS | Edge / Chroma | TempMAE |
+| --- | ---: | --- | --- | --- | --- | --- | ---: |
+| `AnimeJaNai V3.1 Perf` (`SPANF3 b5f48`) | `74.47` | `33.906 / 0.2743 / 0.1514` | `31.691 / 0.3320 / 0.1964` | `31.360 / 0.2368 / 0.1430` | `31.404 / 0.3317 / 0.1683` | `0.03395 / 0.01223` | `0.007313` |
+| `AnimeJaNai V3.1 Bal` (`SPANF3 b8f64`) | `36.93` | `34.000 /` **`0.2700 / 0.1475`** | `31.808 / 0.3286 /` **`0.1908`** | `31.441 / 0.2350 / 0.1430` | `31.459 /` **`0.3279 / 0.1654`** | `0.03391 / 0.01204` | `0.007294` |
+| `AniRes v1 2x` (published `178k`) | `~59.0` | `35.049 / 0.2939 / 0.1800` | **`32.455`** `/ 0.3339 / 0.2122` | `31.475 / 0.1647 / 0.1085` | `31.077 / 0.3668 / 0.2134` | `0.03287 / 0.01118` | `0.006506` |
+| `AniRes v2 2x` Stage 1 (`fidelity`, `110k`) | **`67.46`** | **`35.153`** `/ 0.2943 / 0.1742` | `32.318 / 0.3290 / 0.2158` | **`32.321 / 0.1488 / 0.1042`** | **`31.823`** `/ 0.3614 / 0.2073` | **`0.03159 / 0.01098`** | **`0.006465`** |
+| **`AniRes v2 2x` Stage 2 (`dists_lpips`, prod)** | **`67.46`** | `35.080 / 0.2731 / 0.1523` | `32.282 /` **`0.3145`** `/ 0.1991` | `32.313 / 0.1662 / 0.1054` | `31.811 / 0.3298 / 0.1746` | `0.03185 / 0.01104` | `0.006594` |
+
+**Takeaways vs `AnimeJaNai V3.1 Balanced` (`36.93 FPS`)**:
+- **`1.83x` faster E2E 4K** (`67.46` vs `36.93 FPS`) on the same RTX 3060 Ti.
+- **`+1.08 dB` PSNR**, `-9.6%` lower temporal flicker (`TempMAE 0.006594` vs `0.007294`), sharper edges (`0.03185` vs `0.03391`), and tighter chroma (`0.01104` vs `0.01204`) on controlled CRF 22 while matching perceptual quality (`LPIPSv 0.2731` vs `0.2700`, `DISTS 0.1523` vs `0.1475`).
+- Beats `Balanced` on **hard CRF 28** (`+0.47 dB` PSNR, **`-0.0141` LPIPS-VGG**), **genuine cel anime** (`+0.87 dB` PSNR, **`-0.0688` LPIPS-VGG**, **`-0.0376` DISTS**), and **grainy Blu-ray/DVD Berserk** (`+0.35 dB` PSNR, `LPIPSv 0.3298` vs `0.3279`).
+- Beats published **AniRes v1 2x** while running **`~14%` faster** (`+0.73 to +0.84 dB` on real paired sets, `-0.0208` LPIPS-VGG and `-0.0277` DISTS on CRF 22, `-0.0370` LPIPS-VGG and `-0.0388` DISTS on Berserk).
+
+---
+
+*The sections below document the published v1.0.0 baseline retained on `main`.*
 
 Fast, hardware-specialized anime super-resolution (2x, 3x, 4x) powered by a compact foldable `RepConv` network and a standalone C++20/CUDA inference engine with zero Python, PyTorch, or TensorRT runtime dependencies.
 

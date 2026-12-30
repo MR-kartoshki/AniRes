@@ -195,11 +195,24 @@ Full JSON in [phase6-perceptual-ablations.json](../experiments/phase6-perceptual
 
 **Selected Stage 2 Recipe**: **`dists_lpips` with sparse `--perceptual-every 4` + `--temporal-every 8`**. It beats `p3_gan_dists` on every perceptual metric, PSNR, and `TempMAE` with zero adversarial instability, recovers `+0.038 dB` over dense `p2` (`+0.00002` chroma/edge drift, `+1.0%` `TempMAE` vs `p0`, still well under `AnimeJaNai V3.1 Bal`'s `0.007294`), visually restores crisp filaments and authentic Berserk film grain, and runs **`2.29x` faster** than dense `DISTS+LPIPS`.
 
+---
+
+## Phase 7: Converged `2x` Production Model vs `AnimeJaNai V3.1` & `AniRes v1`
+
+`prod-v2-2x-s1-fidelity` (`120k` steps, `4,022.7s`, `954.6 crops/s`) and `prod-v2-2x-s2-dists_lpips` (`30k` steps, sparse `--perceptual-every 4` + `--temporal-every 8`, `2,344.2s`, `409.5 crops/s`) completed cleanly and exported `anires-v2-2x-dists_lpips.asr` (`1,255,200` bytes, `sha256: 19f2cb7ca1271b5e80ca100e1477cdb908c9ec8debaac3aaecd4f24708bd8572`).
+
+- **Native parity (`anires verify`)**: `psnr_db=65.97`, `max_diff=0.003418`, `mean_diff=0.000367` (`native-v2-p2-exp-mma-sm80-64x128b4`).
+- Full JSON: [eval-v2-2x-prod-vs-animejanai.json](../experiments/eval-v2-2x-prod-vs-animejanai.json).
+
+| Model | E2E 4K FPS | CRF22 PSNR / LPIPSv / DISTS | CRF28 PSNR / LPIPSv / DISTS | CelAnime V1 PSNR / LPIPSv / DISTS | Berserk PSNR / LPIPSv / DISTS | Edge / Chroma | TempMAE |
+| --- | ---: | --- | --- | --- | --- | --- | ---: |
+| `AnimeJaNai V3.1 Perf` | `74.47` | `33.906 / 0.2743 / 0.1514` | `31.691 / 0.3320 / 0.1964` | `31.360 / 0.2368 / 0.1430` | `31.404 / 0.3317 / 0.1683` | `0.03395 / 0.01223` | `0.007313` |
+| `AnimeJaNai V3.1 Bal` | `36.93` | `34.000 /` **`0.2700 / 0.1475`** | `31.808 / 0.3286 /` **`0.1908`** | `31.441 / 0.2350 / 0.1430` | `31.459 /` **`0.3279 / 0.1654`** | `0.03391 / 0.01204` | `0.007294` |
+| `AniRes v1 2x` (`178k`) | `~59.0` | `35.049 / 0.2939 / 0.1800` | **`32.455`** `/ 0.3339 / 0.2122` | `31.475 / 0.1647 / 0.1085` | `31.077 / 0.3668 / 0.2134` | `0.03287 / 0.01118` | `0.006506` |
+| `AniRes v2 2x` S1 (`fidelity`) | **`67.46`** | **`35.153`** `/ 0.2943 / 0.1742` | `32.318 / 0.3290 / 0.2158` | **`32.321 / 0.1488 / 0.1042`** | **`31.823`** `/ 0.3614 / 0.2073` | **`0.03159 / 0.01098`** | **`0.006465`** |
+| **`AniRes v2 2x` S2 (`dists_lpips`)** | **`67.46`** | `35.080 / 0.2731 / 0.1523` | `32.282 /` **`0.3145`** `/ 0.1991` | `32.313 / 0.1662 / 0.1054` | `31.811 / 0.3298 / 0.1746` | `0.03185 / 0.01104` | `0.006594` |
+
 ## Next Steps
 
-1. Run full 2-stage production training (`2x -> 3x -> 4x`) via [run_v2_production.sh](../scripts/run_v2_production.sh):
-   - `2x WSR-Exp64/128-B4-NoGate`: `120k` fidelity + `30k` sparse `dists_lpips`
-   - `3x WSR-Exp128/192-B3`: `100k` fidelity + `25k` sparse `dists_lpips`
-   - `4x WSR-Exp128/256-B4`: `100k` fidelity + `25k` sparse `dists_lpips`
-2. Auto-export `.asr` weights and verify native parity (`anires verify`) after each scale completes.
-3. Re-run full perceptual, blind visual, temporal, and `AnimeJaNai V3.1` benchmarks on converged production checkpoints before proposing v2 release.
+1. Finish `3x WSR-Exp128/192-B3` (`100k` fidelity + `25k` sparse `dists_lpips`, currently running under `systemd`) and `4x WSR-Exp128/256-B4` (`100k` + `25k`).
+2. Benchmark converged `3x` and `4x` against `AniRes v1` and competitors, verify `.asr` parity, and prepare final v2 release assets.
