@@ -1,0 +1,426 @@
+"""Private local external dataset loaders & evaluators for CelAnime V1, Berserk, SL, AMN, 4xDBZ, and Slayers-EXE1."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+import torch
+from torch.nn import functional as F
+
+from .train_v2 import _degrade_val_frame, _rgb_to_y, _y_ssim
+
+
+def _match_pairs_in_dirs(lr_dir: Path, hr_dir: Path) -> list[tuple[Path, Path]]:
+    if not lr_dir.exists() or not hr_dir.exists():
+        raise FileNotFoundError(f"Missing paired dirs: {lr_dir} / {hr_dir}")
+    hr_names = {p.name for p in hr_dir.glob("*.png")}
+    pairs = [(lr_dir / p.name, hr_dir / p.name) for p in sorted(lr_dir.glob("*.png")) if p.name in hr_names]
+    if not pairs:
+        raise RuntimeError(f"No matched LR/HR PNG pairs in {lr_dir} and {hr_dir}")
+    return pairs
+
+
+def paired_tile_keys(root: Path, split: str = "train") -> list[tuple[Path, Path]]:
+    if (root / split / "lr").exists():
+        return _match_pairs_in_dirs(root / split / "lr", root / split / "hr")
+    # Support flat {LR,HR} or {lr,hr} roots (e.g. Berserk, SLdataset, AMNdataset)
+    lr_dir = root / "LR" if (root / "LR").exists() else root / "lr"
+    hr_dir = root / "HR" if (root / "HR").exists() else root / "hr"
+    return _match_pairs_in_dirs(lr_dir, hr_dir)
+
+
+def default_2x_sources(ext_root: Path) -> list[dict]:
+    """Curated multi-source 2x real-paired mix (Berserk last 200 frames reserved for val)."""
+    return [
+        {"name": "celanime-v1", "path": ext_root / "celanime-v1", "split": "train", "weight": 0.50, "slice": None},
+        {"name": "berserk", "path": ext_root / "berserk-paired" / "Berserk", "split": "flat", "weight": 0.25, "slice": (0, -200)},
+        {"name": "sl-dataset", "path": ext_root / "sl-dataset" / "SLdataset", "split": "flat", "weight": 0.18, "slice": None},
+        {"name": "amn-dataset", "path": ext_root / "amn-dataset", "split": "flat", "weight": 0.07, "slice": None},
+    ]
+
+
+def paired_sources_batch_iter(sources: list[dict], crop: int, batch: int, seed: int = 86, scale: int = 2):
+    """Weighted multi-source real-paired batch iterator with random aligned crops and D4 aug."""
+    loaded: list[tuple[str, list[tuple[Path, Path]], float]] = []
+    for src in sources:
+        split = src.get("split", "train")
+        pairs = paired_tile_keys(Path(src["path"]), split="train" if split == "flat" else split)
+        sl = src.get("slice")
+        if sl is not None:
+            pairs = pairs[sl[0] : sl[1]]
+        if not pairs:
+            raise RuntimeError(f"Source {src.get('name', src['path'])} yielded 0 pairs")
+        loaded.append((src.get("name", str(src["path"])), pairs, float(src.get("weight", 1.0))))
+    weights = np.array([w for _, _, w in loaded], dtype=np.float64)
+    weights /= weights.sum()
+    rng = np.random.default_rng(seed)
+
+    while True:
+        src_choices = rng.choice(len(loaded), size=batch, p=weights)
+        lrs, hrs = [], []
+        for s_idx in src_choices:
+            _, pairs, _ = loaded[int(s_idx)]
+            for _attempt in range(8):
+                lp, hp = pairs[int(rng.integers(0, len(pairs)))]
+                lr_arr = np.asarray(Image.open(lp).convert("RGB"), dtype=np.uint8)
+                hr_arr = np.asarray(Image.open(hp).convert("RGB"), dtype=np.uint8)
+                lh, lw = lr_arr.shape[:2]
+                if lh < crop or lw < crop or hr_arr.shape[0] < lh * scale or hr_arr.shape[1] < lw * scale:
+                    continue
+                y = int(rng.integers(0, lh - crop + 1))
+                x = int(rng.integers(0, lw - crop + 1))
+                lc = lr_arr[y : y + crop, x : x + crop]
+                hc = hr_arr[y * scale : (y + crop) * scale, x * scale : (x + crop) * scale]
+                turns = int(rng.integers(0, 4))
+                flip = bool(rng.random() < 0.5)
+                if turns:
+                    lc = np.rot90(lc, turns)
+                    hc = np.rot90(hc, turns)
+                if flip:
+                    lc = lc[:, ::-1]
+                    hc = hc[:, ::-1]
+                lrs.append(np.ascontiguousarray(lc))
+                hrs.append(np.ascontiguousarray(hc))
+                break
+        if len(lrs) == batch:
+            yield (
+                torch.from_numpy(np.stack(lrs)).permute(0, 3, 1, 2),
+                torch.from_numpy(np.stack(hrs)).permute(0, 3, 1, 2),
+            )
+
+
+def _degrade_pair_tensor_fast(hr_chw: torch.Tensor, scale: int, rng: np.random.Generator) -> torch.Tensor:
+    """Fast GPU-friendly bicubic downsample + light synthetic H.264-like noise/quantization for temporal pairs."""
+    lr = F.interpolate(hr_chw, scale_factor=1.0 / scale, mode="bicubic", align_corners=False, antialias=True).clamp_(0.0, 1.0)
+    # Match training distribution variance lightly without blocking on ffmpeg subprocesses per step
+    sigma = float(rng.uniform(0.0, 0.012))
+    if sigma > 0.0:
+        lr = (lr + torch.randn_like(lr) * sigma).clamp_(0.0, 1.0)
+    return lr
+
+
+def sequence_temporal_batch_iter(manifest_path: Path, corpus_root: Path, crop: int, batch: int, seed: int = 86, scale: int = 2):
+    """Yield aligned adjacent HR frame pairs (hr_t, hr_t1) from training sequences (excludes eval sets)."""
+    rows = [json.loads(line) for line in manifest_path.read_text().splitlines() if line.strip()]
+    seqs = [r["files"] for r in rows if len(r.get("files", [])) >= 2]
+    if not seqs:
+        raise RuntimeError(f"No multi-frame sequences in {manifest_path}")
+    rng = np.random.default_rng(seed)
+    crop_hr = crop * scale
+    while True:
+        h0s, h1s = [], []
+        attempts = 0
+        while len(h0s) < batch and attempts < batch * 6:
+            attempts += 1
+            files = seqs[int(rng.integers(0, len(seqs)))]
+            i0 = int(rng.integers(0, len(files) - 1))
+            p0, p1 = corpus_root / files[i0], corpus_root / files[i0 + 1]
+            if not (p0.exists() and p1.exists()):
+                continue
+            a0 = np.asarray(Image.open(p0).convert("RGB"), dtype=np.uint8)
+            a1 = np.asarray(Image.open(p1).convert("RGB"), dtype=np.uint8)
+            if a0.shape != a1.shape or a0.shape[0] < crop_hr or a0.shape[1] < crop_hr:
+                continue
+            y = int(rng.integers(0, a0.shape[0] - crop_hr + 1))
+            x = int(rng.integers(0, a0.shape[1] - crop_hr + 1))
+            c0 = a0[y : y + crop_hr, x : x + crop_hr]
+            c1 = a1[y : y + crop_hr, x : x + crop_hr]
+            turns = int(rng.integers(0, 4))
+            flip = bool(rng.random() < 0.5)
+            if turns:
+                c0, c1 = np.rot90(c0, turns), np.rot90(c1, turns)
+            if flip:
+                c0, c1 = c0[:, ::-1], c1[:, ::-1]
+            h0s.append(np.ascontiguousarray(c0))
+            h1s.append(np.ascontiguousarray(c1))
+        if len(h0s) == batch:
+            yield (
+                torch.from_numpy(np.stack(h0s)).permute(0, 3, 1, 2),
+                torch.from_numpy(np.stack(h1s)).permute(0, 3, 1, 2),
+            )
+
+
+@torch.no_grad()
+def _lucas_kanade_flow_level(g0: torch.Tensor, g1: torch.Tensor, win: int = 7) -> torch.Tensor:
+    """Single-scale dense Lucas-Kanade optical flow g0 -> g1 in pixel units [B, 2, H, W]."""
+    b, _, h, w = g0.shape
+    ix = F.pad(g0[:, :, :, 2:] - g0[:, :, :, :-2], (1, 1, 0, 0)) * 0.5
+    iy = F.pad(g0[:, :, 2:, :] - g0[:, :, :-2, :], (0, 0, 1, 1)) * 0.5
+    it = g1 - g0
+    pad = win // 2
+    sxx = F.avg_pool2d(ix * ix, win, stride=1, padding=pad)
+    syy = F.avg_pool2d(iy * iy, win, stride=1, padding=pad)
+    sxy = F.avg_pool2d(ix * iy, win, stride=1, padding=pad)
+    sxt = F.avg_pool2d(ix * it, win, stride=1, padding=pad)
+    syt = F.avg_pool2d(iy * it, win, stride=1, padding=pad)
+    det = sxx * syy - sxy * sxy
+    # Ridge regularization avoids exploding flow on flat regions
+    reg = 1e-4
+    det_r = det + reg * (sxx + syy) + reg * reg
+    u = (-(syy + reg) * sxt + sxy * syt) / det_r
+    v = (sxy * sxt - (sxx + reg) * syt) / det_r
+    return torch.cat([u, v], dim=1).clamp_(-6.0, 6.0)
+
+
+@torch.no_grad()
+def _warp_grid(x: torch.Tensor, flow: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Backward-warp x using flow (t -> t+1) in pixel coordinates. Returns (warped, valid_mask)."""
+    b, _, h, w = x.shape
+    gy, gx = torch.meshgrid(
+        torch.arange(h, device=x.device, dtype=x.dtype),
+        torch.arange(w, device=x.device, dtype=x.dtype),
+        indexing="ij",
+    )
+    nx = gx[None] + flow[:, 0]
+    ny = gy[None] + flow[:, 1]
+    valid = ((nx >= 0.0) & (nx <= w - 1.0) & (ny >= 0.0) & (ny <= h - 1.0)).unsqueeze(1).to(x.dtype)
+    gnx = 2.0 * nx / max(w - 1, 1) - 1.0
+    gny = 2.0 * ny / max(h - 1, 1) - 1.0
+    grid = torch.stack([gnx, gny], dim=-1)
+    warped = F.grid_sample(x, grid, mode="bilinear", padding_mode="border", align_corners=True)
+    return warped, valid
+
+
+@torch.no_grad()
+def _coarse_to_fine_flow(img0: torch.Tensor, img1: torch.Tensor, levels: int = 3) -> torch.Tensor:
+    """Fast 3-level coarse-to-fine Lucas-Kanade optical flow [B, 2, H, W] in pixel units."""
+    g0 = _rgb_to_y(img0)
+    g1 = _rgb_to_y(img1)
+    pyr0 = [g0]
+    pyr1 = [g1]
+    for _ in range(levels - 1):
+        pyr0.append(F.avg_pool2d(pyr0[-1], 2, stride=2))
+        pyr1.append(F.avg_pool2d(pyr1[-1], 2, stride=2))
+
+    flow = torch.zeros(img0.shape[0], 2, pyr0[-1].shape[-2], pyr0[-1].shape[-1], device=img0.device, dtype=img0.dtype)
+    for lvl in range(levels - 1, -1, -1):
+        p0, p1 = pyr0[lvl], pyr1[lvl]
+        if flow.shape[-2:] != p0.shape[-2:]:
+            flow = F.interpolate(flow, size=p0.shape[-2:], mode="bilinear", align_corners=True) * 2.0
+        w1, _ = _warp_grid(p1, flow)
+        df = _lucas_kanade_flow_level(p0, w1, win=7)
+        flow = (flow + df).clamp_(-16.0, 16.0)
+    return flow
+
+
+def confidence_temporal_loss(
+    pred_t: torch.Tensor,
+    pred_t1: torch.Tensor,
+    ref_t: torch.Tensor,
+    ref_t1: torch.Tensor,
+    *,
+    has_hr_pair: bool = True,
+    sigma_fb: float = 1.0,
+    sigma_i: float = 0.05,
+    sigma_m: float = 8.0,
+    delta: float = 0.02,
+) -> tuple[torch.Tensor, float]:
+    """Confidence-weighted robust motion-compensated temporal loss.
+
+    L_temp = sum_p(w_p * rho(e_p)) / (sum_p(w_p) + eps)
+    where w_p combines in-bounds mask, forward-backward flow consistency,
+    photometric consistency, and motion-magnitude confidence.
+    When has_hr_pair=True, e_p compares the predicted temporal residual against
+    the true HR temporal residual so genuine lighting/shading shifts aren't blurred.
+    """
+    with torch.no_grad():
+        f_fwd = _coarse_to_fine_flow(ref_t.float(), ref_t1.float(), levels=3)
+        f_bwd = _coarse_to_fine_flow(ref_t1.float(), ref_t.float(), levels=3)
+        f_bwd_w, valid_fb = _warp_grid(f_bwd, f_fwd)
+        fb_err2 = (f_fwd + f_bwd_w).square().sum(dim=1, keepdim=True)
+        flow_m2 = f_fwd.square().sum(dim=1, keepdim=True)
+        ref_t1_w, valid_r = _warp_grid(ref_t1.float(), f_fwd)
+        photo_err = (ref_t.float() - ref_t1_w).abs().mean(dim=1, keepdim=True)
+        valid = valid_fb * valid_r
+        w_p = (
+            valid
+            * torch.exp(-fb_err2 / (2.0 * sigma_fb * sigma_fb))
+            * torch.exp(-photo_err / sigma_i)
+            * torch.exp(-flow_m2 / (2.0 * sigma_m * sigma_m))
+        )
+
+    # Differentiable warp of pred_t1 using detached flow f_fwd
+    pred_t1_w, _ = _warp_grid(pred_t1.float(), f_fwd)
+    if has_hr_pair:
+        e_p = (pred_t.float() - pred_t1_w) - (ref_t.float() - ref_t1_w)
+    else:
+        e_p = pred_t.float() - pred_t1_w
+
+    # Smooth Charbonnier robust penalty rho(e_p) = sqrt(e_p^2 + delta^2) - delta
+    rho = torch.sqrt(e_p.square() + delta * delta) - delta
+    loss = (w_p * rho).sum() / (w_p.sum() * 3.0 + 1e-6)
+    return loss, float(w_p.mean().item())
+
+
+def paired_batch_iter(root: Path, crop: int, batch: int, seed: int = 86, split: str = "train", scale: int = 2):
+    pairs = paired_tile_keys(root, split=split)
+    rng = np.random.default_rng(seed)
+    n = len(pairs)
+    while True:
+        idxs = rng.integers(0, n, size=batch)
+        lrs, hrs = [], []
+        for idx in idxs:
+            lp, hp = pairs[int(idx)]
+            lr_arr = np.asarray(Image.open(lp).convert("RGB"), dtype=np.uint8)
+            hr_arr = np.asarray(Image.open(hp).convert("RGB"), dtype=np.uint8)
+            lh, lw = lr_arr.shape[:2]
+            if lh < crop or lw < crop:
+                continue
+            y = int(rng.integers(0, lh - crop + 1))
+            x = int(rng.integers(0, lw - crop + 1))
+            lc = lr_arr[y : y + crop, x : x + crop]
+            hc = hr_arr[y * scale : (y + crop) * scale, x * scale : (x + crop) * scale]
+            turns = int(rng.integers(0, 4))
+            flip = bool(rng.random() < 0.5)
+            if turns:
+                lc = np.rot90(lc, turns)
+                hc = np.rot90(hc, turns)
+            if flip:
+                lc = lc[:, ::-1]
+                hc = hc[:, ::-1]
+            lrs.append(np.ascontiguousarray(lc))
+            hrs.append(np.ascontiguousarray(hc))
+        if len(lrs) == batch:
+            yield (
+                torch.from_numpy(np.stack(lrs)).permute(0, 3, 1, 2),
+                torch.from_numpy(np.stack(hrs)).permute(0, 3, 1, 2),
+            )
+
+
+def slayers_sequences(root: Path) -> list[tuple[Path, list[Path]]]:
+    hr_dir = root / "hr_p"
+    lr_dir = root / "lr"
+    seqs = []
+    for hp in sorted(hr_dir.glob("*_Frame5.png")):
+        stem = hp.name.replace("_Frame5.png", "")
+        lrs = [lr_dir / f"{stem}_Frame{i}.png" for i in range(1, 10)]
+        if all(p.exists() for p in lrs):
+            seqs.append((hp, lrs))
+    if not seqs:
+        raise RuntimeError(f"No valid 9-frame sequences found under {root}")
+    return seqs
+
+
+def slayers_temporal_batch_iter(root: Path, crop: int, batch: int, seed: int = 86, scale: int = 2):
+    """Yield (lr_center, lr_adj, hr_center) aligned uint8 CHW tensors for temporal consistency loss."""
+    seqs = slayers_sequences(root)
+    rng = np.random.default_rng(seed)
+    n = len(seqs)
+    while True:
+        idxs = rng.integers(0, n, size=batch)
+        lc_list, la_list, hc_list = [], [], []
+        for idx in idxs:
+            hp, lrs = seqs[int(idx)]
+            adj_idx = 3 if rng.random() < 0.5 else 5  # Frame4 or Frame6 adjacent to Frame5
+            lr_c = np.asarray(Image.open(lrs[4]).convert("RGB"), dtype=np.uint8)
+            lr_a = np.asarray(Image.open(lrs[adj_idx]).convert("RGB"), dtype=np.uint8)
+            hr_c = np.asarray(Image.open(hp).convert("RGB"), dtype=np.uint8)
+            lh, lw = lr_c.shape[:2]
+            y = int(rng.integers(0, lh - crop + 1))
+            x = int(rng.integers(0, lw - crop + 1))
+            c0 = lr_c[y : y + crop, x : x + crop]
+            c1 = lr_a[y : y + crop, x : x + crop]
+            hc = hr_c[y * scale : (y + crop) * scale, x * scale : (x + crop) * scale]
+            turns = int(rng.integers(0, 4))
+            flip = bool(rng.random() < 0.5)
+            if turns:
+                c0, c1, hc = np.rot90(c0, turns), np.rot90(c1, turns), np.rot90(hc, turns)
+            if flip:
+                c0, c1, hc = c0[:, ::-1], c1[:, ::-1], hc[:, ::-1]
+            lc_list.append(np.ascontiguousarray(c0))
+            la_list.append(np.ascontiguousarray(c1))
+            hc_list.append(np.ascontiguousarray(hc))
+        yield (
+            torch.from_numpy(np.stack(lc_list)).permute(0, 3, 1, 2),
+            torch.from_numpy(np.stack(la_list)).permute(0, 3, 1, 2),
+            torch.from_numpy(np.stack(hc_list)).permute(0, 3, 1, 2),
+        )
+
+
+def static_temporal_loss(pred_c: torch.Tensor, pred_a: torch.Tensor, lr_c: torch.Tensor, lr_a: torch.Tensor) -> torch.Tensor:
+    """Consistency on neighborhoods where adjacent LR frames are unchanged (no fake HR GT needed)."""
+    scale = pred_c.shape[-1] // lr_c.shape[-1]
+    diff = (lr_c - lr_a).abs().amax(dim=1, keepdim=True)
+    stable_lr = (F.max_pool2d(diff, 5, stride=1, padding=2) < 0.035).float()
+    stable_hr = F.interpolate(stable_lr, scale_factor=scale, mode="nearest")
+    return ((pred_c - pred_a).abs() * stable_hr).sum() / (3.0 * stable_hr.sum()).clamp_min(1.0)
+
+
+@torch.inference_mode()
+def evaluate_real_paired(model, root: Path, scale: int, device: torch.device, max_samples: int = 200) -> dict[str, float]:
+    pairs = paired_tile_keys(root, split="val")[:max_samples]
+    psnrs, ys, ssims, edges, flats, chromas = [], [], [], [], [], []
+    border = 16 * scale
+    reg = (..., slice(border, -border), slice(border, -border))
+    for lp, hp in pairs:
+        lr = torch.from_numpy(np.asarray(Image.open(lp).convert("RGB"), dtype=np.uint8).copy()).permute(2, 0, 1)[None].to(device).float().div_(255.0)
+        hr = torch.from_numpy(np.asarray(Image.open(hp).convert("RGB"), dtype=np.uint8).copy()).permute(2, 0, 1)[None].to(device).float().div_(255.0)
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            pred = model(lr, scale=scale).float().clamp_(0.0, 1.0)
+        pr, hr_r = pred[reg], hr[reg]
+        psnrs.append(float(-10.0 * (pr - hr_r).square().mean().clamp_min(1e-12).log10().item()))
+        py, hy = _rgb_to_y(pr), _rgb_to_y(hr_r)
+        ys.append(float(-10.0 * (py - hy).square().mean().clamp_min(1e-12).log10().item()))
+        ssims.append(_y_ssim(py, hy))
+        hx, hyd = hy.diff(dim=-1), hy.diff(dim=-2)
+        px, pyd = py.diff(dim=-1), py.diff(dim=-2)
+        ex, ey = hx.abs() > 0.05, hyd.abs() > 0.05
+        fx, fy = hx.abs() < 0.015, hyd.abs() < 0.015
+        if (ex.sum() + ey.sum()) > 0:
+            edges.append(float((((px - hx).abs()[ex].sum() + (pyd - hyd).abs()[ey].sum()) / (ex.sum() + ey.sum())).item()))
+        if (fx.sum() + fy.sum()) > 0:
+            flats.append(float((((px - hx).abs()[fx].sum() + (pyd - hyd).abs()[fy].sum()) / (fx.sum() + fy.sum())).item()))
+        chromas.append(float((0.5 * (((pr[:, 0:1] - py) - (hr_r[:, 0:1] - hy)).abs().mean() + ((pr[:, 2:3] - py) - (hr_r[:, 2:3] - hy)).abs().mean())).item()))
+    return {
+        "rgb_psnr": round(float(np.mean(psnrs)), 4),
+        "y_psnr": round(float(np.mean(ys)), 4),
+        "y_ssim": round(float(np.mean(ssims)), 5),
+        "edge_mae": round(float(np.mean(edges)), 6) if edges else 0.0,
+        "flat_grad_mae": round(float(np.mean(flats)), 6) if flats else 0.0,
+        "chroma_mae": round(float(np.mean(chromas)), 6),
+        "n_samples": len(pairs),
+    }
+
+
+@torch.inference_mode()
+def evaluate_temporal_consistency(model, eval_manifest: Path, corpus_root: Path, scale: int, device: torch.device, max_seqs: int = 12) -> dict[str, float]:
+    """Measure static-region temporal MAE on consecutive frames of frozen-evaluation.jsonl."""
+    import tempfile
+    rows = [json.loads(l) for l in eval_manifest.read_text().splitlines() if l.strip()]
+    step = max(1, len(rows) // max_seqs)
+    chosen = rows[::step][:max_seqs]
+    static_maes = []
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        for r in chosen:
+            if len(r["files"]) < 2:
+                continue
+            p0, p1 = corpus_root / r["files"][0], corpus_root / r["files"][1]
+            if not (p0.exists() and p1.exists()):
+                continue
+            h0 = Image.open(p0).convert("RGB")
+            h1 = Image.open(p1).convert("RGB")
+            w, h = h0.size
+            unit = 2 * scale
+            cw, ch = min(1024, (w // unit) * unit), min(1024, (h // unit) * unit)
+            x0, y0 = ((w - cw) // 2 // unit) * unit, ((h - ch) // 2 // unit) * unit
+            c0, c1 = h0.crop((x0, y0, x0 + cw, y0 + ch)), h1.crop((x0, y0, x0 + cw, y0 + ch))
+            l0 = _degrade_val_frame(c0, scale, 22, tmp)
+            l1 = _degrade_val_frame(c1, scale, 22, tmp)
+            t0 = torch.from_numpy(np.asarray(l0, dtype=np.uint8).copy()).permute(2, 0, 1)[None].to(device).float().div_(255.0)
+            t1 = torch.from_numpy(np.asarray(l1, dtype=np.uint8).copy()).permute(2, 0, 1)[None].to(device).float().div_(255.0)
+            hr0 = torch.from_numpy(np.asarray(c0, dtype=np.uint8).copy()).permute(2, 0, 1)[None].to(device).float().div_(255.0)
+            hr1 = torch.from_numpy(np.asarray(c1, dtype=np.uint8).copy()).permute(2, 0, 1)[None].to(device).float().div_(255.0)
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                pr0 = model(t0, scale=scale).float().clamp_(0.0, 1.0)
+                pr1 = model(t1, scale=scale).float().clamp_(0.0, 1.0)
+            mh, mw = min(pr0.shape[-2], hr0.shape[-2]), min(pr0.shape[-1], hr0.shape[-1])
+            pr0, pr1, hr0, hr1 = pr0[..., :mh, :mw], pr1[..., :mh, :mw], hr0[..., :mh, :mw], hr1[..., :mh, :mw]
+            chg = (hr0 - hr1).abs().amax(dim=1, keepdim=True)
+            stable = (F.max_pool2d(chg, 5, stride=1, padding=2) < 0.035).float()
+            if stable.sum() > 100:
+                static_maes.append(float((((pr0 - pr1) - (hr0 - hr1)).abs() * stable).sum().div(3.0 * stable.sum()).item()))
+    return {"static_temporal_mae": round(float(np.mean(static_maes)), 6) if static_maes else 0.0, "n_seqs": len(static_maes)}

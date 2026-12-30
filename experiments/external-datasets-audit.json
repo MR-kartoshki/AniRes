@@ -1,0 +1,168 @@
+{
+  "slayers_exe1": {
+    "status": "ok",
+    "total_images": 4240,
+    "total_sequences": 2,
+    "sequence_lengths": {
+      "424": 1,
+      "3816": 1
+    },
+    "meta_files": [],
+    "sample_paths": [
+      "hr_p/show100_Frame5.png",
+      "hr_p/show101_Frame5.png",
+      "hr_p/show102_Frame5.png",
+      "hr_p/show103_Frame5.png",
+      "hr_p/show104_Frame5.png"
+    ],
+    "sampled_sequences": 2,
+    "resolutions": {
+      "256x256": 3816,
+      "512x512": 424
+    },
+    "modes": {
+      "RGB": 4240
+    },
+    "corrupt_in_sample": 0,
+    "blank_in_sample": 0,
+    "frame_pairs_checked": 4238,
+    "exact_duplicate_pair_frac": 0.0,
+    "low_motion_pair_frac_lt_1": 0.0009,
+    "motion_mae_p10_p50_p90": [
+      1.807,
+      14.946,
+      62.664
+    ],
+    "min_eval_dhash_hamming": 19,
+    "closest_eval_match": {
+      "title": "sol-levante",
+      "seq": "hr_p",
+      "hamming": 19
+    }
+  },
+  "celanime_v1_remote": {
+    "status": "ok",
+    "archive_bytes": 53743465497,
+    "remote_bytes_read": 61653019,
+    "total_entries": 294402,
+    "extensions": {
+      ".png": 294402
+    },
+    "top_dirs": {
+      "hr": 147201,
+      "lr": 147201
+    },
+    "meta_files": [],
+    "sample_entries": [
+      "hr/berserk_ep01__seq_0000_f000__x232_y264.png",
+      "hr/berserk_ep01__seq_0000_f000__x584_y440.png",
+      "hr/berserk_ep01__seq_0001_f000__x200_y264.png",
+      "hr/berserk_ep01__seq_0001_f000__x520_y40.png",
+      "hr/berserk_ep01__seq_0001_f000__x552_y440.png",
+      "hr/berserk_ep01__seq_0002_f000__x280_y24.png",
+      "hr/berserk_ep01__seq_0002_f000__x696_y440.png",
+      "hr/berserk_ep01__seq_0003_f000__x648_y8.png",
+      "hr/berserk_ep01__seq_0003_f000__x760_y440.png",
+      "hr/berserk_ep01__seq_0004_f000__x200_y24.png"
+    ],
+    "paired_count": 147201,
+    "suspicious_eval_keyword_paths": [
+      "hr/evangelion_ep01__seq_0000_f000__x168_y312.png",
+      "hr/evangelion_ep01__seq_0000_f000__x600_y424.png",
+      "hr/evangelion_ep01__seq_0000_f000__x808_y88.png",
+      "hr/evangelion_ep01__seq_0001_f000__x312_y568.png",
+      "hr/evangelion_ep01__seq_0001_f000__x744_y56.png",
+      "hr/evangelion_ep01__seq_0001_f000__x760_y456.png",
+      "hr/evangelion_ep01__seq_0002_f000__x392_y120.png",
+      "hr/evangelion_ep01__seq_0002_f000__x792_y136.png",
+      "hr/evangelion_ep01__seq_0002_f000__x8_y8.png",
+      "hr/evangelion_ep01__seq_0003_f000__x824_y552.png",
+      "hr/evangelion_ep01__seq_0003_f000__x856_y56.png",
+      "hr/evangelion_ep01__seq_0003_f000__x8_y392.png",
+      "hr/evangelion_ep01__seq_0004_f000__x120_y200.png",
+      "hr/evangelion_ep01__seq_0004_f000__x296_y552.png",
+      "hr/evangelion_ep01__seq_0004_f000__x520_y232.png",
+      "hr/evangelion_ep01__seq_0005_f000__x296_y328.png",
+      "hr/evangelion_ep01__seq_0005_f000__x664_y200.png",
+      "hr/evangelion_ep01__seq_0006_f000__x440_y328.png",
+      "hr/evangelion_ep01__seq_0006_f000__x728_y600.png",
+      "hr/evangelion_ep01__seq_0006_f000__x8_y264.png",
+      "hr/evangelion_ep01__seq_0007_f000__x232_y600.png",
+      "hr/evangelion_ep01__seq_0007_f000__x440_y40.png",
+      "hr/evangelion_ep01__seq_0007_f000__x600_y472.png",
+      "hr/evangelion_ep01__seq_0008_f000__x120_y376.png",
+      "hr/evangelion_ep01__seq_0008_f000__x248_y8.png",
+      "hr/evangelion_ep01__seq_0008_f000__x440_y600.png",
+      "hr/evangelion_ep01__seq_0009_f000__x216_y408.png",
+      "hr/evangelion_ep01__seq_0009_f000__x248_y8.png",
+      "hr/evangelion_ep01__seq_0009_f000__x584_y536.png",
+      "hr/evangelion_ep01__seq_0010_f000__x136_y24.png"
+    ],
+    "distinct_prefixes_count": 128,
+    "top_prefixes": {
+      "laputa_dvd__seq": 5226,
+      "val_megazone23__seq": 3967,
+      "megazone23_p2__seq": 3860,
+      "porco_rosso_dvd__seq": 3738,
+      "mononoke_ld__seq": 3343,
+      "mononoke_vhs__seq": 3258,
+      "whisper_heart_dvd__seq": 3237,
+      "totoro_dvd__seq": 3202,
+      "kiki_ld__seq": 3133,
+      "porco_rosso_ld__seq": 2904,
+      "wind_named_amnesia__seq": 2859,
+      "val_grave_fireflies__seq": 2730,
+      "vampire_hunter_d__seq": 2589,
+      "val_gundam_f91__seq": 2537,
+      "val_project_ako__seq": 2515,
+      "whisper_heart_vhs__seq": 2481,
+      "ghost_in_the_shell__seq": 2406,
+      "val_project_ako_ld__seq": 2395,
+      "megazone23_p3_ep01__seq": 2376,
+      "slayers_return__seq": 2314,
+      "cagliostro_dvd__seq": 2255,
+      "megazone23_p3_ep02__seq": 1882,
+      "slayers_movie__seq": 1764,
+      "iria_dvd_ep01__seq": 1489,
+      "iria_dvd_ep02__seq": 1397,
+      "iria_dvd_ep03__seq": 1272,
+      "iria_dvd_ep04__seq": 1272,
+      "demon_city_p01__seq": 1181,
+      "iria_dvd_ep06__seq": 1166,
+      "cowboy_bebop_ep03__seq": 1156,
+      "cowboy_bebop_ep01__seq": 1150,
+      "iria_dvd_ep05__seq": 1137,
+      "cagliostro_ld__seq": 1106,
+      "cowboy_bebop_ep10__seq": 1090,
+      "cowboy_bebop_ep07__seq": 1083
+    },
+    "sampled_pairs": 40,
+    "corrupt_in_sample": 0,
+    "flat_hr_in_sample": 0,
+    "lr_sizes": {
+      "256x256": 40
+    },
+    "hr_sizes": {
+      "512x512": 40
+    },
+    "scale_ratios": {
+      "2.00x2.00": 40
+    },
+    "alignment_shifts": {
+      "(0,0)": 40
+    },
+    "psnr_lr_vs_bicubic_hr_shift0_mean": 31.77,
+    "psnr_lr_vs_bicubic_hr_best_mean": 31.77,
+    "psnr_lr_vs_bicubic_hr_shift0_p10_p50_p90": [
+      26.24,
+      32.47,
+      36.56
+    ],
+    "min_eval_dhash_hamming": 12,
+    "closest_eval_match": {
+      "title": "sol-levante",
+      "key": "cagliostro_ld__seq_0425_f000__x248_y152.png",
+      "hamming": 12
+    }
+  }
+}

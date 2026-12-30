@@ -1,0 +1,200 @@
+[
+  {
+    "arch": "V1-R",
+    "folded_params": 148484,
+    "gflops_1080p": 612.91,
+    "rf_lr": 35,
+    "proj_native_ms": 15.77,
+    "proj_native_fps": 63.4,
+    "wall_s": 342.1,
+    "crops_per_sec": 467.7,
+    "rgb_psnr": 34.7428,
+    "y_psnr": 37.5109,
+    "y_ssim": 0.93369,
+    "edge_mae": 0.033418,
+    "flat_grad_mae": 0.005092,
+    "chroma_mae": 0.011871,
+    "phase_shift_mae": 0.0,
+    "by_title": {
+      "edgerunners": 36.4512,
+      "evangelion": 35.2944,
+      "sol-levante": 32.4829
+    }
+  },
+  {
+    "arch": "WSR-Exp48/64",
+    "folded_params": 314816,
+    "gflops_1080p": 325.47,
+    "rf_lr": 50,
+    "proj_native_ms": 7.45,
+    "proj_native_fps": 134.2,
+    "wall_s": 285.5,
+    "crops_per_sec": 560.5,
+    "rgb_psnr": 34.6931,
+    "y_psnr": 37.4044,
+    "y_ssim": 0.93347,
+    "edge_mae": 0.033791,
+    "flat_grad_mae": 0.005066,
+    "chroma_mae": 0.011749,
+    "phase_shift_mae": 0.00151,
+    "by_title": {
+      "edgerunners": 36.2874,
+      "evangelion": 35.3322,
+      "sol-levante": 32.4597
+    }
+  },
+  {
+    "arch": "PU64-4",
+    "folded_params": 494448,
+    "gflops_1080p": 511.47,
+    "rf_lr": 58,
+    "proj_native_ms": 8.91,
+    "proj_native_fps": 112.2,
+    "wall_s": 281.3,
+    "crops_per_sec": 568.7,
+    "rgb_psnr": 34.6895,
+    "y_psnr": 37.4069,
+    "y_ssim": 0.93353,
+    "edge_mae": 0.033684,
+    "flat_grad_mae": 0.005064,
+    "chroma_mae": 0.011771,
+    "phase_shift_mae": 0.0016,
+    "by_title": {
+      "edgerunners": 36.3701,
+      "evangelion": 35.2325,
+      "sol-levante": 32.4658
+    }
+  },
+  {
+    "arch": "PU48-5",
+    "folded_params": 349536,
+    "gflops_1080p": 361.3,
+    "rf_lr": 70,
+    "proj_native_ms": 8.8,
+    "proj_native_fps": 113.6,
+    "wall_s": 285.7,
+    "crops_per_sec": 560.0,
+    "rgb_psnr": 34.6452,
+    "y_psnr": 37.3963,
+    "y_ssim": 0.93343,
+    "edge_mae": 0.033815,
+    "flat_grad_mae": 0.00507,
+    "chroma_mae": 0.011852,
+    "phase_shift_mae": 0.001676,
+    "by_title": {
+      "edgerunners": 36.2624,
+      "evangelion": 35.2445,
+      "sol-levante": 32.4287
+    }
+  },
+  {
+    "arch": "B48/32-5",
+    "folded_params": 222656,
+    "gflops_1080p": 229.92,
+    "rf_lr": 70,
+    "proj_native_ms": 7.34,
+    "proj_native_fps": 136.3,
+    "wall_s": 284.3,
+    "crops_per_sec": 562.8,
+    "rgb_psnr": 34.5936,
+    "y_psnr": 37.375,
+    "y_ssim": 0.9331,
+    "edge_mae": 0.034022,
+    "flat_grad_mae": 0.00507,
+    "chroma_mae": 0.011949,
+    "phase_shift_mae": 0.001434,
+    "by_title": {
+      "edgerunners": 36.1426,
+      "evangelion": 35.2601,
+      "sol-levante": 32.378
+    }
+  },
+  {
+    "arch": "H16/48-5",
+    "folded_params": 347872,
+    "gflops_1080p": 360.91,
+    "rf_lr": 68,
+    "proj_native_ms": 9.7,
+    "proj_native_fps": 103.1,
+    "wall_s": 295.6,
+    "crops_per_sec": 541.2,
+    "rgb_psnr": 34.5558,
+    "y_psnr": 37.4029,
+    "y_ssim": 0.93334,
+    "edge_mae": 0.033744,
+    "flat_grad_mae": 0.005071,
+    "chroma_mae": 0.012069,
+    "phase_shift_mae": 0.00144,
+    "by_title": {
+      "edgerunners": 36.1675,
+      "evangelion": 35.1449,
+      "sol-levante": 32.355
+    }
+  },
+  {
+    "arch": "PU4-96",
+    "folded_params": 1499808,
+    "gflops_1080p": 388.18,
+    "rf_lr": 140,
+    "proj_native_ms": 6.0,
+    "proj_native_fps": 166.6,
+    "wall_s": 298.6,
+    "crops_per_sec": 535.8,
+    "rgb_psnr": 34.3719,
+    "y_psnr": 37.2683,
+    "y_ssim": 0.93194,
+    "edge_mae": 0.03583,
+    "flat_grad_mae": 0.005133,
+    "chroma_mae": 0.012226,
+    "phase_shift_mae": 0.000966,
+    "by_title": {
+      "edgerunners": 35.526,
+      "evangelion": 35.3161,
+      "sol-levante": 32.2737
+    }
+  },
+  {
+    "arch": "PU4-64",
+    "folded_params": 713216,
+    "gflops_1080p": 184.47,
+    "rf_lr": 140,
+    "proj_native_ms": 4.23,
+    "proj_native_fps": 236.5,
+    "wall_s": 284.8,
+    "crops_per_sec": 561.8,
+    "rgb_psnr": 34.3261,
+    "y_psnr": 37.2228,
+    "y_ssim": 0.93175,
+    "edge_mae": 0.036445,
+    "flat_grad_mae": 0.005137,
+    "chroma_mae": 0.012252,
+    "phase_shift_mae": 0.000849,
+    "by_title": {
+      "edgerunners": 35.3965,
+      "evangelion": 35.3208,
+      "sol-levante": 32.2609
+    }
+  },
+  {
+    "arch": "DR-PU4-64/16",
+    "folded_params": 717228,
+    "gflops_1080p": 196.88,
+    "rf_lr": 140,
+    "proj_native_ms": 5.61,
+    "proj_native_fps": 178.3,
+    "wall_s": 300.4,
+    "crops_per_sec": 532.7,
+    "rgb_psnr": 34.3117,
+    "y_psnr": 37.1903,
+    "y_ssim": 0.93153,
+    "edge_mae": 0.036115,
+    "flat_grad_mae": 0.005219,
+    "chroma_mae": 0.012228,
+    "phase_shift_mae": 0.000698,
+    "by_title": {
+      "edgerunners": 35.3945,
+      "evangelion": 35.2873,
+      "sol-levante": 32.2534
+    }
+  }
+]

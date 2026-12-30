@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -16,6 +17,7 @@
 #include "anires/gpu_arch.hpp"
 #include "anires/native_backend.hpp"
 #include "anires/server.hpp"
+#include "anires/v2_backend.hpp"
 #include "anires/video_pipeline.hpp"
 
 namespace {
@@ -153,32 +155,50 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        // Auto-apply cached autotune result when user leaves kernel/swizzle/band-height on auto.
-        if ((kernel_override == anires::KernelVariant::Auto) &&
-            swizzle_override < 0 && band_height_override < 0 && macro_tile == 0) {
-            auto gpu = anires::detect_gpu_info(0);
-            auto meta = anires::load_asr_model(model_path);
-            auto [tw, th] = parse_size(size_str);
-            auto key = anires::make_autotune_key(gpu, static_cast<int>(meta.scale()), tw, th, precision);
-            anires::TuneConfig tc;
-            if (run_autotune_flag) {
-                tc = anires::run_autotune(model_path, tw, th, precision, tune_cache_path, force_tune, true);
-                kernel_override = tc.kernel;
-                swizzle_override = tc.swizzle_log2;
-                band_height_override = tc.band_height;
-                if (!l2_explicit) l2_persist = tc.l2_persist;
-            } else if (cmd == "bench" && anires::load_autotune_entry(tune_cache_path, key, tc)) {
-                kernel_override = tc.kernel;
-                swizzle_override = tc.swizzle_log2;
-                band_height_override = tc.band_height;
-                if (!l2_explicit) l2_persist = tc.l2_persist;
+        auto meta_peek = anires::load_asr_model(model_path);
+        std::unique_ptr<anires::ModelBackend> backend_ptr;
+        anires::NativeAniResBackend* v1_raw = nullptr;
+        anires::NativeAniResV2Backend* v2_raw = nullptr;
+        if (meta_peek.is_v2) {
+            auto v2b = std::make_unique<anires::NativeAniResV2Backend>(model_path);
+            v2_raw = v2b.get();
+            backend_ptr = std::move(v2b);
+        } else {
+            // Auto-apply cached autotune result when user leaves kernel/swizzle/band-height on auto.
+            if ((kernel_override == anires::KernelVariant::Auto) &&
+                swizzle_override < 0 && band_height_override < 0 && macro_tile == 0) {
+                auto gpu = anires::detect_gpu_info(0);
+                auto [tw, th] = parse_size(size_str);
+                auto key = anires::make_autotune_key(gpu, static_cast<int>(meta_peek.scale()), tw, th, precision);
+                anires::TuneConfig tc;
+                if (run_autotune_flag) {
+                    tc = anires::run_autotune(model_path, tw, th, precision, tune_cache_path, force_tune, true);
+                    kernel_override = tc.kernel;
+                    swizzle_override = tc.swizzle_log2;
+                    band_height_override = tc.band_height;
+                    if (!l2_explicit) l2_persist = tc.l2_persist;
+                } else if (cmd == "bench" && anires::load_autotune_entry(tune_cache_path, key, tc)) {
+                    kernel_override = tc.kernel;
+                    swizzle_override = tc.swizzle_log2;
+                    band_height_override = tc.band_height;
+                    if (!l2_explicit) l2_persist = tc.l2_persist;
+                }
             }
+            auto v1b = std::make_unique<anires::NativeAniResBackend>(
+                model_path, macro_tile, mega_block, kernel_override, swizzle_override,
+                l2_persist, band_height_override, precision
+            );
+            v1_raw = v1b.get();
+            backend_ptr = std::move(v1b);
         }
-
-        anires::NativeAniResBackend backend(
-            model_path, macro_tile, mega_block, kernel_override, swizzle_override,
-            l2_persist, band_height_override, precision
-        );
+        anires::ModelBackend& backend = *backend_ptr;
+        const auto& active_gpu = v1_raw ? v1_raw->gpu_info() : v2_raw->gpu_info();
+        const auto& active_model = v1_raw ? v1_raw->model() : v2_raw->model();
+        const std::string active_kname = v1_raw ? anires::kernel_variant_name(v1_raw->active_kernel()) : "wmma-v2-p2";
+        const std::string active_pname = v1_raw ? anires::precision_name(v1_raw->active_precision()) : "fp16";
+        const int active_sw = v1_raw ? v1_raw->active_swizzle_log2() : 0;
+        const int active_bh = v1_raw ? v1_raw->active_band_height() : 0;
+        const bool active_l2 = v1_raw ? v1_raw->l2_persist_enabled() : false;
 
         if (cmd == "verify") {
             auto [w, h] = parse_size(size_str);
@@ -213,14 +233,14 @@ int main(int argc, char** argv) {
             double psnr = -10.0 * std::log10(std::max(mse, 1e-12));
             std::cout << std::fixed << std::setprecision(6)
                       << "{\"backend\":\"" << backend.name()
-                      << "\",\"gpu_name\":\"" << backend.gpu_info().name
-                      << "\",\"gpu_arch\":\"" << backend.gpu_info().arch_name
-                      << "\",\"cc\":\"" << backend.gpu_info().cc_major << "." << backend.gpu_info().cc_minor
-                      << "\",\"kernel\":\"" << anires::kernel_variant_name(backend.active_kernel())
-                      << "\",\"precision\":\"" << anires::precision_name(backend.active_precision())
-                      << "\",\"swizzle_log2\":" << backend.active_swizzle_log2()
-                      << ",\"band_height\":" << backend.active_band_height()
-                      << ",\"l2_persist\":" << (backend.l2_persist_enabled() ? "true" : "false")
+                      << "\",\"gpu_name\":\"" << active_gpu.name
+                      << "\",\"gpu_arch\":\"" << active_gpu.arch_name
+                      << "\",\"cc\":\"" << active_gpu.cc_major << "." << active_gpu.cc_minor
+                      << "\",\"kernel\":\"" << active_kname
+                      << "\",\"precision\":\"" << active_pname
+                      << "\",\"swizzle_log2\":" << active_sw
+                      << ",\"band_height\":" << active_bh
+                      << ",\"l2_persist\":" << (active_l2 ? "true" : "false")
                       << ",\"scale\":" << s
                       << ",\"macro_tile\":" << macro_tile
                       << ",\"max_diff\":" << max_d
@@ -229,7 +249,7 @@ int main(int argc, char** argv) {
             cudaStreamDestroy(stream);
             cudaFree(d_in);
             cudaFree(d_out);
-            const double thresh = (backend.active_precision() == anires::Precision::FP8) ? 35.0 : 60.0;
+            const double thresh = (v1_raw && v1_raw->active_precision() == anires::Precision::FP8) ? 35.0 : 60.0;
             return (psnr >= thresh) ? 0 : 2;
         }
 
@@ -266,24 +286,26 @@ int main(int argc, char** argv) {
             float med = times[times.size() / 2];
             float p95 = times[std::min(times.size() - 1, static_cast<size_t>(0.95 * times.size()))];
             const double px = static_cast<double>(w) * h;
-            const double c = backend.model().width();
-            const double blk = backend.model().blocks();
-            const double out_c = 3.0 * s * s;
-            const double flops = px * 2.0 * (9.0 * 3.0 * c + blk * (3.0 * 9.0 * c * c + c * c) + 9.0 * c * out_c);
+            const double c = active_model.width();
+            const double e = active_model.expand();
+            const double blk = active_model.blocks();
+            const double flops = active_model.is_v2
+                ? (px * 0.25) * 2.0 * (9.0 * 12.0 * c + blk * (2.0 * 9.0 * c * e + c * c) + 9.0 * c * 3.0 * (4.0 * s * s))
+                : px * 2.0 * (9.0 * 3.0 * c + blk * (3.0 * 9.0 * c * c + c * c) + 9.0 * c * (3.0 * s * s));
             const double tflops = flops / (med * 1e-3) / 1e12;
             size_t free_b = 0, total_b = 0;
             cudaMemGetInfo(&free_b, &total_b);
 
             std::cout << std::fixed << std::setprecision(2)
                       << "{\"backend\":\"" << backend.name()
-                      << "\",\"gpu_name\":\"" << backend.gpu_info().name
-                      << "\",\"gpu_arch\":\"" << backend.gpu_info().arch_name
-                      << "\",\"cc\":\"" << backend.gpu_info().cc_major << "." << backend.gpu_info().cc_minor
-                      << "\",\"kernel\":\"" << anires::kernel_variant_name(backend.active_kernel())
-                      << "\",\"precision\":\"" << anires::precision_name(backend.active_precision())
-                      << "\",\"swizzle_log2\":" << backend.active_swizzle_log2()
-                      << ",\"band_height\":" << backend.active_band_height()
-                      << ",\"l2_persist\":" << (backend.l2_persist_enabled() ? "true" : "false")
+                      << "\",\"gpu_name\":\"" << active_gpu.name
+                      << "\",\"gpu_arch\":\"" << active_gpu.arch_name
+                      << "\",\"cc\":\"" << active_gpu.cc_major << "." << active_gpu.cc_minor
+                      << "\",\"kernel\":\"" << active_kname
+                      << "\",\"precision\":\"" << active_pname
+                      << "\",\"swizzle_log2\":" << active_sw
+                      << ",\"band_height\":" << active_bh
+                      << ",\"l2_persist\":" << (active_l2 ? "true" : "false")
                       << ",\"size\":\"" << w << "x" << h
                       << "\",\"scale\":" << s
                       << ",\"macro_tile\":" << macro_tile

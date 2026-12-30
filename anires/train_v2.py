@@ -1,0 +1,583 @@
+"""AniRes v2 controlled training & evaluation harness (single-scale and joint multi-scale)."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+
+import numpy as np
+from PIL import Image
+import torch
+from torch.nn import functional as F
+
+from .online_data import fast_online_batches, online_groups
+from .train import _build_scheduler, fidelity_loss
+from .v2_models import build_v2_model, count_flops_and_params, receptive_field_lr
+
+
+def _rgb_to_y(x: torch.Tensor) -> torch.Tensor:
+    return 0.2126 * x[:, 0:1] + 0.7152 * x[:, 1:2] + 0.0722 * x[:, 2:3]
+
+
+def _y_ssim(pred_y: torch.Tensor, target_y: torch.Tensor) -> float:
+    c1, c2 = 0.01**2, 0.03**2
+    mu_x = F.avg_pool2d(pred_y, 7, 1, 3)
+    mu_y = F.avg_pool2d(target_y, 7, 1, 3)
+    sig_x = F.avg_pool2d(pred_y * pred_y, 7, 1, 3) - mu_x * mu_x
+    sig_y = F.avg_pool2d(target_y * target_y, 7, 1, 3) - mu_y * mu_y
+    sig_xy = F.avg_pool2d(pred_y * target_y, 7, 1, 3) - mu_x * mu_y
+    num = (2 * mu_x * mu_y + c1) * (2 * sig_xy + c2)
+    den = (mu_x * mu_x + mu_y * mu_y + c1) * (sig_x + sig_y + c2)
+    return float((num / den.clamp_min(1e-12)).mean().item())
+
+
+def _degrade_val_frame(hr: Image.Image, scale: int, crf: int, tmp: Path) -> Image.Image:
+    w, h = hr.size
+    lr_w = ((w // scale) // 2) * 2
+    lr_h = ((h // scale) // 2) * 2
+    lr_clean = hr.resize((lr_w, lr_h), Image.Resampling.BICUBIC)
+    in_png = tmp / "in.png"
+    out_mp4 = tmp / "out.mp4"
+    out_png = tmp / "out.png"
+    lr_clean.save(in_png)
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(in_png),
+            "-c:v",
+            "libx264",
+            "-crf",
+            str(crf),
+            "-preset",
+            "medium",
+            "-pix_fmt",
+            "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            str(out_mp4),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-i", str(out_mp4), "-frames:v", "1", str(out_png)],
+        check=True,
+    )
+    return Image.open(out_png).convert("RGB")
+
+
+def load_or_build_val_set(
+    manifest_path: Path,
+    corpus_root: Path,
+    scale: int,
+    max_per_title: int = 8,
+    crf: int = 22,
+    crop_hr: int = 1024,
+) -> list[tuple[str, torch.Tensor, torch.Tensor]]:
+    """Deterministic RF-safe paired validation crops from frozen-evaluation.jsonl.
+
+    Default crop_hr=1024 gives lr=512 (2x), 341 (3x), 256 (4x), all comfortably exceeding
+    even p=4 receptive field (RF=140 LR) so every architecture has a large valid interior.
+    """
+    cache_path = Path("experiments") / f"val-cache-{scale}x-n{max_per_title}-crf{crf}-hr{crop_hr}.pt"
+    if cache_path.exists():
+        return torch.load(cache_path, map_location="cpu", weights_only=False)
+
+    rows = [json.loads(line) for line in manifest_path.read_text().splitlines() if line.strip()]
+    by_title: dict[str, list[dict]] = {}
+    for r in rows:
+        by_title.setdefault(r["title"], []).append(r)
+
+    samples: list[tuple[str, torch.Tensor, torch.Tensor]] = []
+    # Keep even multiple of 2*scale so LR crops align cleanly with YUV420 and p=4
+    unit = 4 * scale
+    crop_h = (crop_hr // unit) * unit
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        for title, items in sorted(by_title.items()):
+            # Evenly spaced across available sequences for that title
+            step = max(1, len(items) // max_per_title)
+            chosen = items[::step][:max_per_title]
+            for r in chosen:
+                mid = r["files"][len(r["files"]) // 2]
+                hr_path = corpus_root / mid
+                if not hr_path.exists():
+                    continue
+                hr_full = Image.open(hr_path).convert("RGB")
+                w, h = hr_full.size
+                # Center crop HR to exact multiple of unit
+                ch = min(crop_h, (h // unit) * unit)
+                cw = min(crop_h, (w // unit) * unit)
+                x0 = ((w - cw) // 2 // unit) * unit
+                y0 = ((h - ch) // 2 // unit) * unit
+                hr_crop = hr_full.crop((x0, y0, x0 + cw, y0 + ch))
+                lr_crop = _degrade_val_frame(hr_crop, scale, crf, tmp)
+                lr_t = torch.from_numpy(np.asarray(lr_crop, dtype=np.uint8).copy()).permute(2, 0, 1).unsqueeze(0)
+                hr_t = torch.from_numpy(np.asarray(hr_crop, dtype=np.uint8).copy()).permute(2, 0, 1).unsqueeze(0)
+                samples.append((title, lr_t, hr_t))
+
+    if not samples:
+        raise RuntimeError(f"Validation set is empty! Check manifest={manifest_path} and corpus_root={corpus_root}")
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(samples, cache_path)
+    return samples
+
+
+@torch.inference_mode()
+def evaluate_v2(
+    model,
+    samples: list[tuple[str, torch.Tensor, torch.Tensor]],
+    scale: int,
+    device: torch.device,
+    *,
+    common_lr_border: int = 72,
+    compute_phase_shift: bool = True,
+) -> dict[str, float]:
+    rgb_psnrs, y_psnrs, y_ssims = [], [], []
+    edge_maes, flat_maes, chroma_maes = [], [], []
+    by_title: dict[str, list[float]] = {}
+    phase_diffs = []
+    border = min(common_lr_border * scale, samples[0][2].shape[-1] // 4) if samples else 0
+    reg = (..., slice(border, -border if border else None), slice(border, -border if border else None))
+    p = max(1, int(getattr(model, "p", 1)))
+
+    for idx, (title, lr_u8, hr_u8) in enumerate(samples):
+        lr = lr_u8.to(device, non_blocking=True).float().div_(255.0)
+        hr = hr_u8.to(device, non_blocking=True).float().div_(255.0)
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            pred = model(lr, scale=scale).float().clamp_(0.0, 1.0)
+        pred_r, hr_r = pred[reg], hr[reg]
+        err = pred_r - hr_r
+        mse = err.square().mean().clamp_min(1e-12)
+        psnr_val = float(-10.0 * mse.log10().item())
+        rgb_psnrs.append(psnr_val)
+        by_title.setdefault(title, []).append(psnr_val)
+
+        py, hy = _rgb_to_y(pred_r), _rgb_to_y(hr_r)
+        y_mse = (py - hy).square().mean().clamp_min(1e-12)
+        y_psnrs.append(float(-10.0 * y_mse.log10().item()))
+        y_ssims.append(_y_ssim(py, hy))
+
+        # Edge vs flat-region gradient error on HR target luma
+        hx = hy.diff(dim=-1)
+        hy_d = hy.diff(dim=-2)
+        px = py.diff(dim=-1)
+        py_d = py.diff(dim=-2)
+        edge_mask_x = hx.abs() > 0.05
+        edge_mask_y = hy_d.abs() > 0.05
+        flat_mask_x = hx.abs() < 0.015
+        flat_mask_y = hy_d.abs() < 0.015
+        e_num = (px - hx).abs()[edge_mask_x].sum() + (py_d - hy_d).abs()[edge_mask_y].sum()
+        e_den = edge_mask_x.sum() + edge_mask_y.sum()
+        if e_den > 0:
+            edge_maes.append(float((e_num / e_den).item()))
+        f_num = (px - hx).abs()[flat_mask_x].sum() + (py_d - hy_d).abs()[flat_mask_y].sum()
+        f_den = flat_mask_x.sum() + flat_mask_y.sum()
+        if f_den > 0:
+            flat_maes.append(float((f_num / f_den).item()))
+
+        # Chroma MAE (Cb/Cr proxy: R-Y, B-Y)
+        c_err = ((pred_r[:, 0:1] - py) - (hr_r[:, 0:1] - hy)).abs().mean() + (
+            (pred_r[:, 2:3] - py) - (hr_r[:, 2:3] - hy)
+        ).abs().mean()
+        chroma_maes.append(float((0.5 * c_err).item()))
+
+        # Phase-shift consistency on first 2 samples per title (dx=1, dy=0..p-1)
+        if compute_phase_shift and idx < 4 and p > 1:
+            shifts = []
+            for dy in range(p):
+                for dx in range(p):
+                    if dy == 0 and dx == 0:
+                        continue
+                    lr_s = lr[:, :, dy:, dx:]
+                    with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                        pred_s = model(lr_s, scale=scale).float().clamp_(0.0, 1.0)
+                    # Align onto common interior
+                    sy, sx = dy * scale, dx * scale
+                    sh_h, sh_w = pred_s.shape[-2] - 2 * border, pred_s.shape[-1] - 2 * border
+                    if sh_h > 16 and sh_w > 16:
+                        a = pred[:, :, sy + border : sy + border + sh_h, sx + border : sx + border + sh_w]
+                        b = pred_s[:, :, border : border + sh_h, border : border + sh_w]
+                        shifts.append(float((a - b).abs().mean().item()))
+            if shifts:
+                phase_diffs.append(float(np.mean(shifts)))
+
+    out = {
+        "rgb_psnr": round(float(np.mean(rgb_psnrs)), 4),
+        "y_psnr": round(float(np.mean(y_psnrs)), 4),
+        "y_ssim": round(float(np.mean(y_ssims)), 5),
+        "edge_mae": round(float(np.mean(edge_maes)), 6) if edge_maes else 0.0,
+        "flat_grad_mae": round(float(np.mean(flat_maes)), 6) if flat_maes else 0.0,
+        "chroma_mae": round(float(np.mean(chroma_maes)), 6),
+        "phase_shift_mae": round(float(np.mean(phase_diffs)), 6) if phase_diffs else 0.0,
+        "by_title": {k: round(float(np.mean(v)), 4) for k, v in sorted(by_title.items())},
+        "n_samples": len(samples),
+    }
+    return out
+
+
+def _update_ema(ema: torch.nn.Module, model: torch.nn.Module, decay: float) -> None:
+    with torch.no_grad():
+        for ep, mp in zip(ema.parameters(), model.parameters()):
+            ep.mul_(decay).add_(mp, alpha=1.0 - decay)
+        for eb, mb in zip(ema.buffers(), model.buffers()):
+            eb.copy_(mb)
+
+
+def _gpu_loss_scale_norm(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    return fidelity_loss(pred, target)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arch", required=True)
+    parser.add_argument("--run", type=Path, required=True)
+    parser.add_argument("--scales", type=int, nargs="+", default=[2], choices=(2, 3, 4))
+    parser.add_argument("--steps", type=int, default=8000)
+    parser.add_argument("--batch", type=int, default=32)
+    parser.add_argument("--crop", type=int, default=128)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--warmup-steps", type=int, default=400)
+    parser.add_argument("--seed", type=int, default=86)
+    parser.add_argument("--edge-rep", action="store_true")
+    parser.add_argument("--ema-decay", type=float, default=0.999)
+    parser.add_argument("--compile", action="store_true")
+    parser.add_argument("--online-manifest", type=Path, required=True)
+    parser.add_argument("--corpus-root", type=Path, required=True)
+    parser.add_argument("--eval-manifest", type=Path, required=True)
+    parser.add_argument("--val-per-title", type=int, default=8)
+    parser.add_argument("--val-crop-hr", type=int, default=1024)
+    parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--crops-per-image", type=int, default=4)
+    parser.add_argument("--prefetch", type=int, default=8)
+    parser.add_argument("--tiled-codec", action="store_true")
+    parser.add_argument("--fast-decode", action="store_true")
+    parser.add_argument("--validate-every", type=int, default=2000)
+    parser.add_argument("--log-every", type=int, default=500)
+    parser.add_argument("--save-best", action="store_true")
+    parser.add_argument("--paired-dir", type=Path, default=None, help="Real paired LR/HR root (train/{lr,hr} or flat {LR,HR})")
+    parser.add_argument("--paired-multi", action="store_true", help="Treat --paired-dir as external root with curated 2x multi-source mix")
+    parser.add_argument("--paired-ratio", type=float, default=0.25, help="Probability of sampling a real paired batch")
+    parser.add_argument("--temporal-mode", choices=("none", "static", "confidence"), default="none", help="Temporal consistency loss mode")
+    parser.add_argument("--temporal-dir", type=Path, default=None, help="Slayers-EXE1 temporal root (hr_p, lr) for static/Slayers mode")
+    parser.add_argument("--temporal-weight", type=float, default=0.01, help="Target max temporal consistency weight lambda_max")
+    parser.add_argument("--temporal-start-frac", type=float, default=0.6, help="Fraction of steps before ramping temporal weight")
+    parser.add_argument("--temporal-every", type=int, default=4, help="Run temporal auxiliary step every N steps")
+    parser.add_argument("--eval-paired-dir", type=Path, default=None, help="Real paired val root for final eval")
+    parser.add_argument("--eval-temporal", action="store_true", help="Always evaluate frozen static temporal MAE at end")
+    parser.add_argument("--ledger", type=Path, default=Path("experiments/ledger.jsonl"))
+    args = parser.parse_args()
+
+    scales = tuple(args.scales)
+    args.run.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    torch.backends.cudnn.benchmark = True
+    torch.set_float32_matmul_precision("high")
+    device = torch.device("cuda")
+
+    rows = [json.loads(line) for line in args.online_manifest.read_text().splitlines() if line.strip()]
+    max_scale = max(scales)
+    groups = online_groups(rows, max_scale, args.crop, titles=None)
+    if not groups:
+        raise RuntimeError(f"No eligible training sequences for scale={max_scale} crop={args.crop}")
+    # Fail fast if corpus_root is wrong instead of spinning workers on FileNotFoundError.
+    sample_row = next(iter(groups.values()))[0]
+    sample_path = args.corpus_root / sample_row["files"][0]
+    if not sample_path.exists():
+        raise FileNotFoundError(f"Corpus root mismatch: {sample_path} does not exist")
+
+    val_sets = {
+        s: load_or_build_val_set(
+            args.eval_manifest,
+            args.corpus_root,
+            s,
+            max_per_title=args.val_per_title,
+            crop_hr=args.val_crop_hr,
+        )
+        for s in scales
+    }
+
+    raw_model = build_v2_model(args.arch, scales=scales, edge_rep=args.edge_rep)
+    cost = count_flops_and_params(raw_model, 1080, 1920, scale=scales[0])
+    rf_lr, halo_lr = receptive_field_lr(raw_model)
+    train_params = sum(p.numel() for p in raw_model.parameters())
+    raw_model = raw_model.to(device)
+    ema = copy.deepcopy(raw_model).eval()
+    for p in ema.parameters():
+        p.requires_grad_(False)
+
+    model = torch.compile(raw_model, mode="default") if args.compile else raw_model
+    optimizer = torch.optim.AdamW(raw_model.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.0, fused=True)
+    scheduler = _build_scheduler(optimizer, args.steps, args.warmup_steps, eta_min=1e-6)
+
+    # One online loader per scale for homogeneous batches
+    workers_each = max(1, args.workers // len(scales))
+    loaders = {
+        s: fast_online_batches(
+            groups,
+            args.corpus_root,
+            s,
+            args.crop,
+            args.batch,
+            args.seed + 17 * s,
+            workers_each,
+            crops_per_image=args.crops_per_image,
+            prefetch=args.prefetch,
+            tiled_codec=args.tiled_codec,
+            fast_decode=args.fast_decode,
+        )
+        for s in scales
+    }
+
+    paired_iter = None
+    if args.paired_dir is not None:
+        from .external_data import default_2x_sources, paired_batch_iter, paired_sources_batch_iter
+        if args.paired_multi and scales[0] == 2:
+            paired_iter = paired_sources_batch_iter(
+                default_2x_sources(args.paired_dir), args.crop, args.batch, seed=args.seed + 99, scale=2
+            )
+        else:
+            paired_iter = paired_batch_iter(
+                args.paired_dir, args.crop, args.batch, seed=args.seed + 99, split="train", scale=scales[0]
+            )
+    temporal_mode = args.temporal_mode
+    if temporal_mode == "none" and args.temporal_dir is not None:
+        temporal_mode = "static"
+    temporal_iter = None
+    seq_temp_iter = None
+    static_temp_fn = None
+    conf_temp_fn = None
+    if temporal_mode == "static" and args.temporal_dir is not None:
+        from .external_data import slayers_temporal_batch_iter, static_temporal_loss
+        temporal_iter = slayers_temporal_batch_iter(
+            args.temporal_dir, args.crop, min(args.batch, 16), seed=args.seed + 199, scale=scales[0]
+        )
+        static_temp_fn = static_temporal_loss
+    elif temporal_mode == "confidence":
+        from .external_data import confidence_temporal_loss, sequence_temporal_batch_iter, slayers_temporal_batch_iter
+        conf_temp_fn = confidence_temporal_loss
+        seq_temp_iter = sequence_temporal_batch_iter(
+            args.online_manifest, args.corpus_root, args.crop, min(args.batch, 16), seed=args.seed + 211, scale=scales[0]
+        )
+        if args.temporal_dir is not None:
+            temporal_iter = slayers_temporal_batch_iter(
+                args.temporal_dir, args.crop, min(args.batch, 16), seed=args.seed + 199, scale=scales[0]
+            )
+    mix_rng = np.random.default_rng(args.seed + 313)
+    temp_start_step = int(args.steps * args.temporal_start_frac)
+    temp_w_acc = 0.0
+    temp_w_n = 0
+
+    curve = []
+    best_psnr = -1e9
+    best_metrics = {}
+    t_start = time.perf_counter()
+    t_train = 0.0
+    loss_acc = 0.0
+    loss_n = 0
+    seen_crops = 0
+    seen_lr_pixels = 0
+    seen_hr_pixels = 0
+
+    print(
+        f"=== RUN {args.run.name} | arch={args.arch} edge_rep={args.edge_rep} scales={scales} "
+        f"steps={args.steps} batch={args.batch} crop={args.crop} | "
+        f"train_p={train_params:,} fold_p={cost['folded_params']:,} GFLOP(2x)={cost['gflops']} RF={rf_lr} ==="
+    )
+
+    try:
+        for step in range(1, args.steps + 1):
+            s = scales[(step - 1) % len(scales)]
+            use_paired = paired_iter is not None and s == scales[0] and mix_rng.random() < args.paired_ratio
+            if use_paired:
+                lr_raw, hr_raw = next(paired_iter)
+            else:
+                lr_raw, hr_raw = next(loaders[s])
+            t0 = time.perf_counter()
+            lr_t = (lr_raw if torch.is_tensor(lr_raw) else torch.from_numpy(lr_raw)).to(device, non_blocking=True)
+            hr_t = (hr_raw if torch.is_tensor(hr_raw) else torch.from_numpy(hr_raw)).to(device, non_blocking=True)
+            if lr_t.ndim == 4 and lr_t.shape[-1] == 3:
+                lr_t = lr_t.permute(0, 3, 1, 2)
+                hr_t = hr_t.permute(0, 3, 1, 2)
+            lr_t = lr_t.float().div_(255.0)
+            hr_t = hr_t.float().div_(255.0)
+
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(device.type, dtype=torch.bfloat16):
+                pred = model(lr_t, scale=s)
+                loss = _gpu_loss_scale_norm(pred.float(), hr_t)
+                if temporal_mode == "static" and temporal_iter is not None and static_temp_fn is not None and step % args.temporal_every == 0:
+                    lc_raw, la_raw, hc_raw = next(temporal_iter)
+                    lc_t = lc_raw.to(device, non_blocking=True).float().div_(255.0)
+                    la_t = la_raw.to(device, non_blocking=True).float().div_(255.0)
+                    hc_t = hc_raw.to(device, non_blocking=True).float().div_(255.0)
+                    pc = model(lc_t, scale=s).float()
+                    with torch.no_grad():
+                        pa = model(la_t, scale=s).float()
+                    t_loss = _gpu_loss_scale_norm(pc, hc_t) + args.temporal_weight * static_temp_fn(pc, pa, lc_t, la_t)
+                    loss = loss + 0.5 * t_loss
+                elif temporal_mode == "confidence" and conf_temp_fn is not None and step > temp_start_step and step % args.temporal_every == 0:
+                    ramp = min(1.0, max(0.0, (step - temp_start_step) / max(1, args.steps - temp_start_step)))
+                    lam_t = args.temporal_weight * ramp
+                    if lam_t > 0.0:
+                        if temporal_iter is not None and mix_rng.random() < 0.35:
+                            lc_raw, la_raw, hc_raw = next(temporal_iter)
+                            lc_t = lc_raw.to(device, non_blocking=True).float().div_(255.0)
+                            la_t = la_raw.to(device, non_blocking=True).float().div_(255.0)
+                            hc_t = hc_raw.to(device, non_blocking=True).float().div_(255.0)
+                            pc = model(lc_t, scale=s).float()
+                            with torch.no_grad():
+                                pa = model(la_t, scale=s).float()
+                                ref_c = F.interpolate(lc_t, size=pc.shape[-2:], mode="bicubic", align_corners=False).clamp_(0.0, 1.0)
+                                ref_a = F.interpolate(la_t, size=pa.shape[-2:], mode="bicubic", align_corners=False).clamp_(0.0, 1.0)
+                            c_loss, w_mean = conf_temp_fn(pc, pa, ref_c, ref_a, has_hr_pair=False)
+                            loss = loss + 0.25 * _gpu_loss_scale_norm(pc, hc_t) + lam_t * c_loss
+                        elif seq_temp_iter is not None:
+                            h0_raw, h1_raw = next(seq_temp_iter)
+                            h0_t = h0_raw.to(device, non_blocking=True).float().div_(255.0)
+                            h1_t = h1_raw.to(device, non_blocking=True).float().div_(255.0)
+                            l0_t = F.interpolate(h0_t, scale_factor=1.0 / s, mode="bicubic", align_corners=False, antialias=True).clamp_(0.0, 1.0)
+                            l1_t = F.interpolate(h1_t, scale_factor=1.0 / s, mode="bicubic", align_corners=False, antialias=True).clamp_(0.0, 1.0)
+                            noise_s = float(mix_rng.uniform(0.0, 0.01))
+                            if noise_s > 0.0:
+                                l0_t = (l0_t + torch.randn_like(l0_t) * noise_s).clamp_(0.0, 1.0)
+                                l1_t = (l1_t + torch.randn_like(l1_t) * noise_s).clamp_(0.0, 1.0)
+                            p0 = model(l0_t, scale=s).float()
+                            with torch.no_grad():
+                                p1 = model(l1_t, scale=s).float()
+                            c_loss, w_mean = conf_temp_fn(p0, p1, h0_t, h1_t, has_hr_pair=True)
+                            loss = loss + lam_t * c_loss
+                        temp_w_acc += w_mean
+                        temp_w_n += 1
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"Non-finite loss at step {step} (scale={s}): {loss.item()}")
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+            optimizer.step()
+            scheduler.step()
+            _update_ema(ema, raw_model, args.ema_decay if step > 50 else 0.9)
+            t_train += time.perf_counter() - t0
+
+            loss_acc += float(loss.item())
+            loss_n += 1
+            seen_crops += args.batch
+            lr_px = args.batch * args.crop * args.crop
+            seen_lr_pixels += lr_px
+            seen_hr_pixels += lr_px * s * s
+
+            if step % args.log_every == 0 or step == args.steps:
+                cps = seen_crops / max(time.perf_counter() - t_start, 1e-6)
+                avg_l = loss_acc / max(loss_n, 1)
+                loss_acc, loss_n = 0.0, 0
+                print(
+                    f"  step {step:>6}/{args.steps} | scale={s}x loss={avg_l:.5f} "
+                    f"lr={optimizer.param_groups[0]['lr']:.2e} cps={cps:.1f}"
+                )
+
+            if step % args.validate_every == 0 or step == args.steps:
+                ev = {}
+                for vs in scales:
+                    ev[f"{vs}x"] = evaluate_v2(
+                        ema, val_sets[vs], vs, device, common_lr_border=72, compute_phase_shift=(step == args.steps)
+                    )
+                primary = ev[f"{scales[0]}x"]["rgb_psnr"]
+                curve.append({"step": step, "elapsed_s": round(time.perf_counter() - t_start, 1), "eval": ev})
+                summary_str = " | ".join(
+                    f"{k}: PSNR={v['rgb_psnr']:.3f} Y={v['y_psnr']:.3f} SSIM={v['y_ssim']:.4f} "
+                    f"edge={v['edge_mae']:.5f} flat={v['flat_grad_mae']:.5f} chroma={v['chroma_mae']:.5f}"
+                    + (f" phase={v['phase_shift_mae']:.5f}" if step == args.steps else "")
+                    for k, v in ev.items()
+                )
+                print(f"  [VAL step {step}] {summary_str}")
+                if primary > best_psnr:
+                    best_psnr = primary
+                    best_metrics = ev
+                    if args.save_best:
+                        torch.save(
+                            {
+                                "arch": args.arch,
+                                "edge_rep": args.edge_rep,
+                                "scales": scales,
+                                "step": step,
+                                "ema": ema.state_dict(),
+                                "model": raw_model.state_dict(),
+                                "metrics": ev,
+                            },
+                            args.run / "best.pt",
+                        )
+    finally:
+        for gen in loaders.values():
+            gen.close()
+
+    real_paired_eval = {}
+    temporal_eval = {}
+    if args.eval_paired_dir is not None or args.eval_temporal:
+        from .external_data import evaluate_real_paired, evaluate_temporal_consistency
+        if args.eval_paired_dir is not None:
+            real_paired_eval = evaluate_real_paired(ema, args.eval_paired_dir, scales[0], device)
+        temporal_eval = evaluate_temporal_consistency(ema, args.eval_manifest, args.corpus_root, scales[0], device)
+        rp_str = (
+            f"PSNR={real_paired_eval['rgb_psnr']:.3f} Y={real_paired_eval['y_psnr']:.3f} "
+            f"SSIM={real_paired_eval['y_ssim']:.4f} edge={real_paired_eval['edge_mae']:.5f} "
+            f"chroma={real_paired_eval['chroma_mae']:.5f} | "
+            if real_paired_eval else ""
+        )
+        print(f"  [EXTRA VAL] {rp_str}temp_mae={temporal_eval['static_temporal_mae']:.6f}")
+
+    wall_s = time.perf_counter() - t_start
+    result = {
+        "run": args.run.name,
+        "arch": args.arch,
+        "edge_rep": args.edge_rep,
+        "scales": list(scales),
+        "steps": args.steps,
+        "batch": args.batch,
+        "crop": args.crop,
+        "lr": args.lr,
+        "seed": args.seed,
+        "compile": args.compile,
+        "paired_ratio": args.paired_ratio if args.paired_dir else 0.0,
+        "paired_multi": bool(args.paired_multi),
+        "temporal_mode": temporal_mode,
+        "temporal_weight": args.temporal_weight if temporal_mode != "none" else 0.0,
+        "temporal_start_frac": args.temporal_start_frac if temporal_mode == "confidence" else 0.0,
+        "temporal_conf_mean": round(temp_w_acc / temp_w_n, 4) if temp_w_n else 0.0,
+        "train_params": train_params,
+        "folded_params": cost["folded_params"],
+        "gflops_1080p": cost["gflops"],
+        "body_traffic_gb": cost["body_traffic_gb"],
+        "rf_lr": rf_lr,
+        "halo_lr": halo_lr,
+        "seen_crops": seen_crops,
+        "seen_lr_pixels": seen_lr_pixels,
+        "seen_hr_pixels": seen_hr_pixels,
+        "wall_s": round(wall_s, 1),
+        "crops_per_sec": round(seen_crops / max(wall_s, 1e-6), 1),
+        "best_eval": best_metrics,
+        "final_eval": curve[-1]["eval"] if curve else {},
+        "real_paired_eval": real_paired_eval,
+        "temporal_eval": temporal_eval,
+        "curve": curve,
+    }
+    (args.run / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+    args.ledger.parent.mkdir(parents=True, exist_ok=True)
+    with args.ledger.open("a") as f:
+        f.write(json.dumps(result) + "\n")
+    print(f"DONE {args.run.name} in {wall_s:.1f}s ({seen_crops/wall_s:.1f} crops/s)")
+
+
+if __name__ == "__main__":
+    main()

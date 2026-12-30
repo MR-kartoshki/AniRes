@@ -1,0 +1,137 @@
+# AniRes v2 Live Development Log
+
+Branch `v2` tracks active R&D toward **maximum visual restoration quality at sustained 60+ FPS end-to-end 4K upscaling** (`hevc_nvenc p4 bf=3 cq=23`, uncached) on an NVIDIA RTX 3060 Ti (`sm_86`, 8 GB VRAM).
+
+Stable v1.0.0 remains untouched on `main` and tag `v1.0.0`. No v2 weights are published yet. See [V2_DESIGN.md](V2_DESIGN.md) for the initial research plan.
+
+---
+
+## Key Architectural Findings (Phases 1 to 3)
+
+- **Winning family**: `p=2` polyphase half-grid + 2-conv inverted-expansion `WSR-Exp` (`C -> E -> C`, multiples of 64) + foldable `EdgeRepConv` (bias-free 1x1 + Sobel-x/y/Laplacian folding into a single 3x3 at zero deployed param cost) + fixed aligned bicubic skip (`a = -0.75`).
+- **Quarter-grid `p=4`** (`PU4-64`, `PU4-96`, `DR-PU4-64/16`) trailed by `-0.32 to -0.37 dB` in Round 1 and was eliminated.
+- **`EdgeRepConv`** lowered validation loss by `-2.1%` (`0.01199 -> 0.01174`) at `+2.6%` training time and `0` extra inference cost.
+- **Fixed aligned bicubic skip** beat learned nearest-init skip by **`+0.049 dB`** (`34.763` vs `34.714`) and cut flat-region gradient MAE from `0.00528` to `0.00507`.
+- **Joint `(2, 3, 4)` multi-scale training** beat independent single-scale training at identical compute budget on both `2x` (`34.701 dB` at 3k steps vs `34.693` at 5k) and `4x` (`31.189 dB` vs `31.118`, `-5.2%` edge MAE).
+- **Dropping the 1x1 Tanh gate (`NoGate`)** matched Tanh-gated quality within **`0.001 dB`** frozen (`34.806` vs `34.805`) while eliminating an entire DRAM-bound kernel per block and unlocking ~25-30% larger models inside 60+ FPS E2E 4K.
+
+### Round 1 Controlled Tournament (`2x`, 5k steps, `B=32`, `crop=128`)
+
+| Arch | Folded Params | Frozen RGB PSNR | Y-PSNR | Y-SSIM | Edge MAE | Flat MAE | Chroma MAE |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `V1-R` (v1 baseline) | `148k` | `34.743 dB` | `37.511` | `0.9337` | `0.03342` | `0.00509` | `0.01187` |
+| `WSR-Exp48/64` | `315k` | `34.693 dB` | `37.404` | `0.9335` | `0.03379` | - | **`0.01175`** |
+| `PU64-4` | `494k` | `34.690 dB` | - | - | - | **`0.00506`** | - |
+| `PU48-5` | - | `34.645 dB` | - | - | - | - | - |
+| `B48/32-5` | - | `34.594 dB` | - | - | - | - | - |
+| `H16/48-5` | - | `34.556 dB` | - | - | - | - | - |
+
+### Round 2 Capacity-Reinvestment Tournament (`--edge-rep`, 5k steps `2x` / 3k steps `4x`)
+
+| Scale | Arch | Folded Params | Frozen RGB PSNR | Y-SSIM | Edge MAE | Chroma MAE |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `2x` | **`WSR-Exp64/128`** (bicubic skip) | `794k` | **`34.796 dB`** | **`0.9342`** | **`0.03340`** | **`0.01154`** |
+| `2x` | `WSR-Exp64/96` (bicubic skip) | `609k` | `34.763 dB` | - | - | - |
+| `2x` | `DR-Exp64/96-16` | - | `34.744 dB` | - | - | - |
+| `2x` | `WSR-Exp64/96-B6` | - | `34.723 dB` | - | - | - |
+| `2x` | `WSR-Exp64/96-Near` | - | `34.714 dB` | - | - | - |
+| `2x` | `PU64-6` | - | `34.655 dB` | - | - | - |
+| `4x` | **`WSR-Exp96/128`** | `1.33M` | **`31.233 dB`** | **`0.8665`** | **`0.05469`** | **`0.01536`** |
+| `4x` | `WSR-Exp64/96-Near` | - | `31.123 dB` | - | - | - |
+| `4x` | `WSR-Exp48/64` | - | `31.118 dB` | - | - | - |
+
+---
+
+## Native C++20/CUDA `ASR2` Engine & 4K E2E Ceiling (RTX 3060 Ti, `sm_86`)
+
+`ASR2` extends the standalone engine (preserving full `ASR1` backward compatibility and `sm_75;80;86;89;100;120` builds with zero warnings):
+
+- Initial prototype `wmma` kernels: `11.26 TFLOP/s` (`72.95 ms` for `WSR-Exp64/128` at `1080p`).
+- Optimized SM80+ `conv3x3_tc_mma_sm80_kernel` (`8x16` tile, `BN=64`, `BK=32`, direct `ldmatrix.x4` from `s_in`, double-buffered L1-cached `cp.async.ca` weights, `mma.sync.aligned.m16n8k16.f16`, fused residual add when `gate=none`), `gate_1x1_res_mma_sm80_kernel`, and cooperative shared-memory bicubic RGB window epilogue: **`41.15 - 50.28 TFLOP/s`** (`19.96 ms` for `WSR-Exp64/128` at `1080p`, body scaling at `~53.8 TFLOP/s`).
+- Numerical parity (`anires verify`): **`65.35 dB` (`2x`), `64.67 dB` (`3x`), `65.32 dB` (`4x`)** vs folded PyTorch FP32 reference.
+- SM80+ `p2_stem_mma_sm80_kernel` (`BN=64`, zero `s_a` copy) is compiled and ready to re-benchmark once the active Phase 5 GPU tournament finishes.
+
+### Measured 64-Aligned Native 4K E2E Ceiling (`hevc_nvenc p4 bf=3 cq=23`, uncached)
+
+Full JSON in [phase4-native-ceiling-64aligned.json](../experiments/phase4-native-ceiling-64aligned.json) and [phase4-native-ceiling.json](../experiments/phase4-native-ceiling.json).
+
+| Scale | Arch | Params | GFLOP | Neural Median | E2E 4K FPS | TFLOP/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `2x` (`1080p->4K`) | **`WSR-Exp64/128-B4-NoGate`** | `625k` | `647.4` | `14.50 ms` | **`66.35 FPS`** | `45.83` |
+| `2x` (`1080p->4K`) | `WSR-Exp64/128-B3` | `490k` | `507.2` | `12.94 ms` | **`73.56 FPS`** | `39.18` |
+| `2x` (`1080p->4K`) | `WSR-Exp64/64-B6` | `503k` | `520.0` | `14.67 ms` | **`64.43 FPS`** | `35.44` |
+| `2x` (`1080p->4K`) | `WSR-Exp64/128-B4` (Tanh) | `642k` | `664.4` | `16.81 ms` | `59.01 FPS` | `39.51` |
+| `2x` (`1080p->4K`) | `WSR-Exp64/128-B5-NoGate` | `773k` | `800.2` | `17.21 ms` | `55.31 FPS` | `47.73` |
+| `3x` (`720p->4K`) | **`WSR-Exp128/192-B3`** | `1.52M` | `697.9` | `16.60 ms` | **`60.88 FPS`** | `42.03` |
+| `3x` (`720p->4K`) | `WSR-Exp128/128-B4` | `1.39M` | `637.5` | `16.10 ms` | **`62.85 FPS`** | `39.60` |
+| `3x` (`720p->4K`) | `WSR-Exp64/128-B8` | `1.28M` | `590.5` | `14.94 ms` | **`67.85 FPS`** | `39.53` |
+| `3x` (`720p->4K`) | `WSR-Exp128/192-B4-NoGate` | `1.91M` | `879.1` | `18.20 ms` | `53.72 FPS` | `49.95` |
+| `4x` (`540p->4K`) | **`WSR-Exp128/256-B4`** | `2.66M` | `689.4` | `15.68 ms` | **`62.66 FPS`** | `43.96` |
+| `4x` (`540p->4K`) | `WSR-Exp128/192-B5` | `2.53M` | `655.5` | `15.21 ms` | **`63.64 FPS`** | `43.09` |
+| `4x` (`540p->4K`) | `WSR-Exp128/128-B7` | `2.42M` | `625.7` | `15.31 ms` | **`63.29 FPS`** | `40.86` |
+| `4x` (`540p->4K`) | `WSR-Exp128/256-B5-NoGate` | `3.19M` | `825.3` | `16.84 ms` | `57.11 FPS` | **`50.28`** |
+
+*Note: widths not divisible by `BN=64` (`48`, `80`, `96`) lose ~25-33% efficiency to tile padding.*
+
+---
+
+## External Datasets & Audits (Private Local Research Only)
+
+No third-party copyrighted frames, archives, or direct download keys are redistributed in this repository. All external sets are screened against held-out evaluation sets by both title keywords and perceptual `dhash64` Hamming distance (`<= 6` excluded).
+
+| Dataset | Type / Scale | Curated Status | Key Audit Findings |
+| --- | --- | --- | --- |
+| **CelAnime V1** | Paired `2x` cel anime | **KEEP** (`30,000` train + `400` val, 120 prefixes) | Exact `(0,0)` alignment; `1,538` eval-keyword entries excluded. Proven **`+0.121 dB` frozen / `+0.558 dB` real val / `-2.8%` TempMAE** at 25% mix. |
+| **Berserk (paired DVD/BD)** | Paired `2x` (`1276x904`) | **KEEP** (`4,814` train + `200` val) | Exact `(0,0)` alignment, `chroma_diff=0.04`, rich natural film grain preserved in HR (`flat_grain_hr=4.492` vs `lr=2.765`). |
+| **SLdataset** | Paired `2x` | **KEEP** (`3,869` pairs) | Exact `(0,0)`, `luma_diff=+0.23`, `chroma_diff=0.34`, `0` corrupt. |
+| **AMNdataset** | Paired `2x` | **KEEP** (`539` pairs) | Exact `(0,0)`, `luma_diff=+0.01`, `chroma_diff=0.33`, `0` corrupt. |
+| **4xDBZ_Scans** | Paired native `4x` 35mm scans | **KEEP** (`800` train + `40` val balanced subset) | Exact `(0,0)`, `chroma_diff=0.07`, `0` corrupt, `0` ratio mismatches. |
+| **Slayers-EXE1-window-temporal** | 9-frame LR temporal windows (`2x`) | **KEEP** (confidence temporal aux) | Exact `(0,0)`, `424` sequences; used only with ramped confidence-weighted robust loss. |
+| **ModernAnimation1080_v3** (Zarxrax) | HR frames (`1080p`) | **KEEP** (`1,543` anime frames in unified manifest) | `61` eval-title frames quarantined + `13` `dhash64<=6` dropped; Western titles split out; `hf=7.356`. |
+| **ClassicAnimation** (Zarxrax) | HR frames (cel + film grain) | **KEEP** (`1,512` anime frames in unified manifest) | `101` eval-title frames quarantined + `3` `dhash64<=6` dropped; Western titles split out; `hf=5.616`. |
+| **HFA2k** | HR `512x512` anime tiles | **KEEP** (`2,568` tiles in unified manifest) | Highest sharpness (`hf=8.402`), `0` eval overlap, `0` corrupt. |
+| **MakotoShinkai_frames** | HR frames | **KEEP** (`2,907` frames in unified manifest) | `3` `dhash64<=6` dropped, `0` corrupt, `hf=4.598`. |
+| **HFA2k_LUDVAE** | Paired `4x` (`64->256`) | Supplementary only | Exact `(0,0)`, `chroma_diff=3.051`, elevated LR noise. |
+| **TrueScale v2** | Paired `2x` (`11,875` matched) | **Rejected for direct RGB** | Western cartoons with systematic color shift (`median_chroma_diff=5.252`; only `5/11,875` pairs `< 2.0`). |
+| **hokuto86** | Paired `2x` (`2,622`) | **Rejected** | `-7.89` luma shift, `3.52` chroma diff, `9/40` misaligned up to 3 px. |
+
+Unified v2 HR manifest totals **`73,376` rows** (`+8,530` eval-decontaminated anime frames/tiles on top of the v1 corpus; `73,376` eligible at `2x`/`3x` `crop=128` and `4x` `crop=96`).
+
+---
+
+## Real-Paired & Confidence-Weighted Ramped Temporal Ablations (`WSR-Exp64/128`, `2x`, 5k steps)
+
+| Experiment | Frozen PSNR | Y-PSNR | SSIM | Edge MAE | Flat MAE | Chroma | Phase | Real PSNR | TempMAE |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Synthetic-only control | `34.796` | `37.437` | `0.9342` | `0.03340` | `0.00505` | `0.01154` | `0.00190` | `31.482` | `0.006890` |
+| `+ CelAnime V1 (25%)` (`lam=0.0`) | **`34.917`** | **`37.572`** | **`0.9345`** | **`0.03299`** | `0.00500` | `0.01152` | `0.00166` | **`32.040`** | `0.006694` |
+| `+ Slayers uniform 0.05` (step 0) | `34.718` | `37.395` | `0.9323` | `0.03436` | `0.00500` | `0.01166` | **`0.00148`** | `31.506` | `0.006836` |
+| `+ Conf-weighted ramped 0.005` (60%) | `34.901` | `37.533` | `0.9343` | `0.03313` | `0.00498` | **`0.01150`** | `0.00152` | `32.028` | `0.006669` |
+| `+ Conf-weighted ramped 0.01` (60%) | `34.881` | `37.531` | `0.9341` | `0.03318` | **`0.00497`** | `0.01154` | `0.00153` | `32.010` | `0.006687` |
+| **`+ Conf-weighted ramped 0.02` (60%)** | `34.892` | `37.522` | `0.9344` | `0.03312` | **`0.00497`** | **`0.01150`** | `0.00151` | `32.026` | **`0.006658`** |
+
+Using the confidence-weighted robust Charbonnier penalty ramped late (`lambda_max=0.02`) recovered `+0.174 dB` frozen and `+0.520 dB` real-paired PSNR over uniform `0.05` while achieving the lowest static temporal MAE (`0.006658`).
+
+---
+
+## Phase 5: 60+ FPS Scale-Specific Tournament (In Progress)
+
+Completed so far (`5k` steps, `--edge-rep`, multi-source real paired `25%` on `2x`, confidence temporal `0.02` ramped from `70%` every 8 steps):
+
+| Scale | Arch | Params | Frozen PSNR | Y-PSNR | SSIM | Edge MAE | Phase | Real PSNR | TempMAE | Status |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `2x` | **`WSR-Exp64/128-B4-NoGate`** | `625k` | **`34.806`** | `37.478` | `0.9338` | `0.03346` | **`0.00150`** | `31.791` | `0.006791` | Done |
+| `2x` | `WSR-Exp64/128-B4` (Tanh) | `642k` | `34.805` | **`37.484`** | **`0.9339`** | **`0.03343`** | `0.00152` | **`31.807`** | **`0.006786`** | Done |
+| `2x` | `WSR-Exp64/64-B6` | `503k` | `34.787` | `37.468` | `0.9339` | `0.03347` | `0.00155` | `31.796` | `0.006799` | Done |
+| `2x` | `WSR-Exp64/128-B3` | `490k` | `34.764` | `37.431` | `0.9331` | `0.03394` | `0.00152` | `31.741` | `0.006799` | Done |
+| `3x` | `WSR-Exp128/192-B3` | `1.52M` | `32.692` | `34.915` | `0.8993` | `0.04391` | `0.00267` | - | `0.007868` | Done |
+| `3x` | `WSR-Exp128/128-B4` | `1.39M` | - | - | - | - | - | - | - | Running |
+| `3x` | `WSR-Exp64/128-B8` | `1.28M` | - | - | - | - | - | - | - | Queued |
+| `4x` | `WSR-Exp128/256-B4` | `2.66M` | - | - | - | - | - | - | - | Queued (`4xDBZ_Scans`) |
+| `4x` | `WSR-Exp128/192-B5` | `2.53M` | - | - | - | - | - | - | - | Queued (`4xDBZ_Scans`) |
+
+## Next Steps
+
+1. Finish Phase 5 `3x` and `4x` runs and verify SM80+ `p2_stem_mma_sm80_kernel` end-to-end 4K FPS uplift.
+2. Benchmark **AnimeJaNai V3 / V3.1** running on its native **`libaji` (`animejanai-inference` / `aji_encode`)** backend alongside `AniRes v1.0.0`, `RealESR-AnimeVideo-v3`, and `AniRes v2` winners under identical end-to-end 4K video and quality/temporal evaluation conditions.
+3. Launch full production v2 training for the winning `2x`, `3x`, and `4x` `60+ FPS` architectures using the unified `73,376`-row HR manifest, expanded `30k` `CelAnime V1` + curated multi-source real-paired mixes, and confidence-weighted ramped temporal loss.

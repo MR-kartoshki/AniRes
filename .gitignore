@@ -33,3 +33,6 @@ private/
 rtx-bench-results/
 anires-autotune-v1.json
 .DS_Store
+
+experiments/runs/
+experiments/val-cache-*.pt

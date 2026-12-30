@@ -1,0 +1,42 @@
+{
+  "base_rows": 64846,
+  "external_hr_rows": 8530,
+  "total_rows": 73376,
+  "external_stats": {
+    "makoto-shinkai": {
+      "candidates": 2910,
+      "kept": 2907,
+      "skipped_kw": 0,
+      "skipped_dhash": 3,
+      "skipped_small": 0,
+      "skipped_corrupt": 0
+    },
+    "modern-animation-1080-v3": {
+      "candidates": 1556,
+      "kept": 1543,
+      "skipped_kw": 0,
+      "skipped_dhash": 13,
+      "skipped_small": 0,
+      "skipped_corrupt": 0
+    },
+    "classic-animation": {
+      "candidates": 1515,
+      "kept": 1512,
+      "skipped_kw": 0,
+      "skipped_dhash": 3,
+      "skipped_small": 0,
+      "skipped_corrupt": 0
+    },
+    "hfa2k": {
+      "candidates": 2568,
+      "kept": 2568,
+      "skipped_kw": 0,
+      "skipped_dhash": 0,
+      "skipped_small": 0,
+      "skipped_corrupt": 0
+    }
+  },
+  "titles_total": 9,
+  "eval_hashes_checked": 65,
+  "note": "hfa2k tiles are 512x512 so eligible for crop=128 at 2x/3x and crop=96 at 4x (side=(crop+32)*scale)"
+}

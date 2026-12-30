@@ -37,6 +37,7 @@ add_library(anires_core STATIC
     src/kernels/fused_stem_head.cu
     src/kernels/fused_block.cu
     src/kernels/frame_cache.cu
+    src/kernels/v2_kernels.cu
 )
 
 target_compile_definitions(anires_core PUBLIC

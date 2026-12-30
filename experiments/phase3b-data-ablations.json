@@ -1,0 +1,99 @@
+{
+  "baseline_synthetic_only": {
+    "run": "r2-wsr-exp64-128-2x",
+    "frozen_val": {
+      "rgb_psnr": 34.7963,
+      "y_psnr": 37.4372,
+      "y_ssim": 0.93419,
+      "edge_mae": 0.033397,
+      "flat_grad_mae": 0.005052,
+      "chroma_mae": 0.011539,
+      "phase_shift_mae": 0.001903,
+      "by_title": {
+        "edgerunners": 36.5642,
+        "evangelion": 35.2666,
+        "sol-levante": 32.5581
+      },
+      "n_samples": 24
+    },
+    "real_paired_eval": {
+      "rgb_psnr": 31.4815,
+      "y_psnr": 32.5632,
+      "y_ssim": 0.94471,
+      "edge_mae": 0.043278,
+      "flat_grad_mae": 0.003977,
+      "chroma_mae": 0.010952,
+      "n_samples": 200
+    },
+    "temporal_eval": {
+      "static_temporal_mae": 0.00689,
+      "n_seqs": 11
+    }
+  },
+  "b1_plus_celanime_v1": {
+    "run": "b1-celanime-wsr-exp64-128-2x",
+    "wall_s": 567.3,
+    "paired_ratio": 0.25,
+    "frozen_val": {
+      "rgb_psnr": 34.9172,
+      "y_psnr": 37.572,
+      "y_ssim": 0.93451,
+      "edge_mae": 0.032994,
+      "flat_grad_mae": 0.005001,
+      "chroma_mae": 0.01152,
+      "phase_shift_mae": 0.001664,
+      "by_title": {
+        "edgerunners": 36.7366,
+        "evangelion": 35.4187,
+        "sol-levante": 32.5962
+      },
+      "n_samples": 24
+    },
+    "real_paired_eval": {
+      "rgb_psnr": 32.0399,
+      "y_psnr": 33.0548,
+      "y_ssim": 0.94979,
+      "edge_mae": 0.042485,
+      "flat_grad_mae": 0.003632,
+      "chroma_mae": 0.010403,
+      "n_samples": 200
+    },
+    "temporal_eval": {
+      "static_temporal_mae": 0.006694,
+      "n_seqs": 11
+    }
+  },
+  "b2_plus_slayers_temporal": {
+    "run": "b2-temporal-wsr-exp64-128-2x",
+    "wall_s": 471.0,
+    "temporal_weight": 0.05,
+    "frozen_val": {
+      "rgb_psnr": 34.718,
+      "y_psnr": 37.3953,
+      "y_ssim": 0.9323,
+      "edge_mae": 0.034357,
+      "flat_grad_mae": 0.005002,
+      "chroma_mae": 0.011659,
+      "phase_shift_mae": 0.001484,
+      "by_title": {
+        "edgerunners": 36.3474,
+        "evangelion": 35.3199,
+        "sol-levante": 32.4866
+      },
+      "n_samples": 24
+    },
+    "real_paired_eval": {
+      "rgb_psnr": 31.5062,
+      "y_psnr": 32.4881,
+      "y_ssim": 0.94337,
+      "edge_mae": 0.045497,
+      "flat_grad_mae": 0.003872,
+      "chroma_mae": 0.010747,
+      "n_samples": 200
+    },
+    "temporal_eval": {
+      "static_temporal_mae": 0.006836,
+      "n_seqs": 11
+    }
+  }
+}

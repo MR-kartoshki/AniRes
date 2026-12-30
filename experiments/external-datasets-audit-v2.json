@@ -1,0 +1,49 @@
+{
+  "berserk-paired": {
+    "name": "berserk-paired",
+    "kind": "paired",
+    "paired_count": 5014,
+    "total_images": 10028,
+    "subdirs": [
+      "Berserk/HR",
+      "Berserk/LR"
+    ],
+    "sampled_pairs": 40,
+    "corrupt": 0,
+    "flat": 0,
+    "lr_sizes": {
+      "638x452": 15,
+      "638x450": 10,
+      "636x450": 6,
+      "638x448": 2,
+      "636x452": 2
+    },
+    "hr_sizes": {
+      "1276x904": 15,
+      "1276x900": 10,
+      "1272x900": 6,
+      "1276x896": 2,
+      "1272x904": 2
+    },
+    "scale_ratios": {
+      "2.000x2.000": 40
+    },
+    "alignment_shifts": {
+      "(0,0)": 40
+    },
+    "psnr_shift0_mean": 32.85,
+    "psnr_best_mean": 32.85,
+    "luma_mean_diff_hr_minus_lr": -1.02,
+    "luma_std_ratio_hr_over_lr": 0.986,
+    "chroma_mean_abs_diff": 0.04,
+    "edge_grad_ratio_hr_over_lr": 1.123,
+    "grain_lap_hr_flat": 4.492,
+    "grain_lap_lr_flat": 2.765,
+    "min_eval_dhash_hamming": 15,
+    "closest_eval_match": {
+      "title": "sol-levante",
+      "file": "BER_02254.png",
+      "hamming": 15
+    }
+  }
+}

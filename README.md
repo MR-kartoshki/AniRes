@@ -1,5 +1,8 @@
 # AniRes
 
+> [!NOTE]
+> **Branch `v2` (Active R&D)**: This branch hosts AniRes v2 development targeting maximum visual restoration quality at sustained **60+ FPS end-to-end 4K** on RTX 3060 Ti (`ASR2` `p=2` `WSR-Exp` engine, `41 - 50 TFLOP/s` native kernels, curated real-paired mixes, and confidence-weighted ramped temporal consistency). Follow live benchmarks and milestones in **[docs/V2_PROGRESS.md](docs/V2_PROGRESS.md)** and **[docs/V2_DESIGN.md](docs/V2_DESIGN.md)**. For the stable published v1.0.0 release, see branch `main` and tag `v1.0.0`.
+
 Fast, hardware-specialized anime super-resolution (2x, 3x, 4x) powered by a compact foldable `RepConv` network and a standalone C++20/CUDA inference engine with zero Python, PyTorch, or TensorRT runtime dependencies.
 
 ## Highlights
