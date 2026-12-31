@@ -47,7 +47,19 @@ Evaluated with official-weight **LPIPS-VGG** and **DISTS** (lower is better), co
 
 *\*AnimeJaNai V3.1 E2E speeds are from the earlier 180-frame `libaji_cuda.so` benchmark ([experiments/competitor-animejanai.json](experiments/competitor-animejanai.json)).*
 
-**Small-sample blind feedback** (4 reviewers, 10 randomized `slow.pics` pairs each comparing `AniRes v2 2x` S2 vs `AnimeJaNai V3.1 Balanced`): `26-11` (`3` ties/mixed, `70.3%` win rate on decided pairs). Individual scores: `6-1` (3 ties), `8-2`, `9-1`, `3-7`. Known tells: slight sharpening overshoot on tiny high-contrast text, and softer grain retention on heavy 35mm film grain / dark CRF 28 regions.
+### Comparison vs AnimeJaNai V3.1 (`2x`, RTX 3060 Ti)
+
+| Metric | `AniRes v2 2x` S2 vs `AnimeJaNai V3.1 Balanced` | `AniRes v2 2x` S2 vs `AnimeJaNai V3.1 Performance` |
+| --- | --- | --- |
+| **E2E 4K Speed** | **`1.83x` faster** (`67.55 - 69.03` steady vs `36.93 FPS` 180f*) | `67.55 - 69.03` steady vs `74.47 FPS` 180f* |
+| **CRF 22 PSNR / TempMAE** | **`+1.08 dB`**, **`-9.6%` flicker** (`0.006594` vs `0.007294`) | **`+1.17 dB`**, **`-9.8%` flicker** (`0.006594` vs `0.007313`) |
+| **CRF 22 LPIPS-VGG / DISTS** | `0.2731` vs `0.2700` / `0.1523` vs `0.1475` | **`0.2731` vs `0.2743`** / `0.1523` vs `0.1514` |
+| **CRF 28 (heavy comp)** | **`+0.47 dB`**, **`-0.0141` LPIPS-VGG** (`0.3145` vs `0.3286`) | **`+0.59 dB`**, **`-0.0175` LPIPS-VGG** (`0.3145` vs `0.3320`) |
+| **CelAnime V1 (200 pairs)** | **`+0.87 dB`**, **`-0.0688` LPIPS-VGG**, **`-0.0376` DISTS** | **`+0.95 dB`**, **`-0.0706` LPIPS-VGG**, **`-0.0376` DISTS** |
+| **Berserk (100 grainy pairs)** | **`+0.35 dB`**, `LPIPSv 0.3298` vs `0.3279` | **`+0.41 dB`**, **`-0.0019` LPIPS-VGG** |
+| **Edge / Chroma MAE (CRF 22)** | **`0.03185` vs `0.03391`**, **`0.01104` vs `0.01204`** | **`0.03185` vs `0.03395`**, **`0.01104` vs `0.01223`** |
+
+**Small-sample blind feedback** (4 reviewers, 10 randomized `slow.pics` pairs each comparing `AniRes v2 2x` S2 vs `AnimeJaNai V3.1 Balanced`): **`26-11`** (`3` ties/mixed, **`70.3%`** win rate on decided pairs). Individual scores: `6-1` (3 ties), `8-2`, `9-1`, `3-7`. Known tells: slight sharpening overshoot on tiny high-contrast text, and softer grain retention on heavy 35mm film grain / dark CRF 28 regions.
 
 ### `3x` (`720p -> 4K`)
 
