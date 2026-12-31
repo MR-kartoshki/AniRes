@@ -19,6 +19,22 @@ Delivers **`~60-69 FPS` sustained end-to-end 4K** (`hevc_nvenc p4 bf=3 cq=23`, u
 - **Standalone C++20/CUDA engine (`anires`)**: zero-copy FFmpeg NVDEC -> CUDA Tensor Core -> NVENC pipeline (`hevc_nvenc`, `h264_nvenc`, and `av1_nvenc` on Ada/Blackwell), exact duplicate-frame caching, audio/subtitle/chapter/metadata passthrough, live progress/ETA, and HTTP worker mode (`anires serve`).
 - **Dual model formats**: native `ASR2` (`.asr`, FP16, `62.50 - 65.97 dB` parity vs PyTorch FP32) and standard folded `.safetensors` (FP32 bit-for-bit `0.00e+00` parity, plus FP16).
 
+## Visual Comparisons
+
+Generated from **Sol Levante** (Netflix & Production I.G, [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/), frame `00895`). Source 4K frame is downscaled to `1080p`/`720p`/`540p`, compressed with H.264 CRF 22 (BT.709), then upscaled back to 4K (`384x384` native 4K crop).
+
+### `2x` (`1080p -> 2160p`)
+
+![AniRes v2 2x comparison](docs/assets/v2-comparison-2x.png)
+
+### `3x` (`720p -> 2160p`)
+
+![AniRes v2 3x comparison](docs/assets/v2-comparison-3x.png)
+
+### `4x` (`540p -> 2160p`)
+
+![AniRes v2 4x comparison](docs/assets/v2-comparison-4x.png)
+
 ## Sustained Real-Anime E2E 4K Throughput (RTX 3060 Ti, `sm_86`)
 
 Measured on two 2+ minute real-anime H.264 clips (`Clip A`: `125s / 3,750f`, `Clip B`: `120s / 3,600f`; `hevc_nvenc p4 bf=3 cq=23`, `--no-cache`). Initialization and encoder flush (`0.25 - 0.27s`) are separated from steady-state loop FPS. Full JSON: [experiments/v2-sustained-e2e-benchmarks.json](experiments/v2-sustained-e2e-benchmarks.json).
