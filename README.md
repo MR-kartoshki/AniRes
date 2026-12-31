@@ -23,6 +23,12 @@ Delivers **`~60-69 FPS` sustained end-to-end 4K** (`hevc_nvenc p4 bf=3 cq=23`, u
 
 Generated from **Sol Levante** (Netflix & Production I.G, [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/), frame `00895`). Source 4K frame is downscaled to `1080p`/`720p`/`540p`, compressed with H.264 CRF 22 (BT.709), then upscaled back to 4K (`384x384` native 4K crop).
 
+### `2x` Direct Competitor Comparison (`AnimeJaNai V3.1 Balanced` vs `AniRes v2 2x`)
+
+*On this high-detail branch crop, `AniRes v2` recovers visibly sharper branches while running **`1.83x` faster** (`67.6-69.0` vs `36.9 FPS`). Crop PSNR is shown honestly (removing subtle 4K grain lowers single-crop PSNR slightly; across the full 24-crop CRF 22 suite `AniRes v2` leads by `+1.08 dB`).*
+
+![AniRes v2 vs AnimeJaNai V3.1 Balanced 2x comparison](docs/assets/v2-vs-animejanai-2x.png)
+
 ### `2x` (`1080p -> 2160p`)
 
 ![AniRes v2 2x comparison](docs/assets/v2-comparison-2x.png)
