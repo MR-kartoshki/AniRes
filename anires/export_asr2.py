@@ -10,6 +10,7 @@ import struct
 import numpy as np
 import torch
 
+from .safetensors_io import save_safetensors
 from .v2_models import AniResV2, build_v2_model
 
 GATE_IDS = {"none": 0, "linear": 1, "tanh": 2}
@@ -120,21 +121,78 @@ def export_asr2(
     return info
 
 
+def export_v2_safetensors(
+    model: AniResV2,
+    out_path: Path,
+    scale: int,
+    *,
+    fp16: bool = False,
+    step: int | None = None,
+    arch: str | None = None,
+) -> dict:
+    """Export folded single-scale AniRes v2 weights to standard Safetensors format."""
+    folded = model.folded().eval().cpu()
+    assert isinstance(folded, AniResV2), "Expected AniResV2 model"
+    target_dtype = torch.float16 if fp16 else torch.float32
+    raw_sd = folded.state_dict()
+    tensors: dict[str, torch.Tensor] = {}
+    for k, v in raw_sd.items():
+        # Keep only the selected scale head so each file is standalone and minimal
+        if k.startswith("heads.") and not k.startswith(f"heads.{scale}."):
+            continue
+        if k.startswith("skips.") and k.startswith("skips.") and not k.startswith(f"skips.{scale}."):
+            continue
+        tensors[k] = v.detach().cpu().to(dtype=target_dtype).contiguous()
+    skip_kind = "near" if folded.skips is not None else "bicubic"
+    meta = {
+        "architecture": arch or f"WSR-Exp{folded.width}/{folded.inner}-B{folded.num_blocks}",
+        "version": "2.0.0",
+        "format": "ASR2",
+        "scale": str(scale),
+        "p": str(folded.p),
+        "width": str(folded.width),
+        "expand": str(folded.inner),
+        "blocks": str(folded.num_blocks),
+        "gate": str(folded.gate_kind),
+        "skip": skip_kind,
+        "dtype": "fp16" if fp16 else "fp32",
+        "license": "MIT",
+        "author": "MR-kartoshki",
+    }
+    if step is not None:
+        meta["step"] = str(step)
+    save_safetensors(tensors, out_path, metadata=meta)
+    return {
+        "out": str(out_path),
+        "bytes": out_path.stat().st_size,
+        "tensors": len(tensors),
+        "dtype": meta["dtype"],
+        "scale": scale,
+        "metadata": meta,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", default=None, help="Architecture name from CANDIDATE_SPECS (random init for bench)")
     parser.add_argument("--ckpt", type=Path, default=None, help="Trained train_v2 best.pt checkpoint")
     parser.add_argument("--scale", type=int, choices=(2, 3, 4), required=True)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path, default=None, help="Output .asr path")
+    parser.add_argument("--safetensors", type=Path, default=None, help="Output folded FP32 .safetensors path")
+    parser.add_argument("--safetensors-fp16", type=Path, default=None, help="Output folded FP16 .safetensors path")
     parser.add_argument("--dump-ref", type=Path, default=None)
     parser.add_argument("--ref-size", default="256x256")
     parser.add_argument("--perturb", action="store_true", help="Perturb weights away from zero for non-trivial parity tests")
     args = parser.parse_args()
 
+    ck_step = None
+    ck_arch = args.arch
     if args.ckpt is not None:
         ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+        ck_arch = ck["arch"]
+        ck_step = ck.get("step")
         model = build_v2_model(ck["arch"], scales=tuple(ck["scales"]), edge_rep=ck.get("edge_rep", False))
-        model.load_state_dict(ck["ema"])
+        model.load_state_dict(ck.get("ema", ck.get("model", ck)))
     elif args.arch is not None:
         model = build_v2_model(args.arch, scales=(args.scale,))
         if args.perturb:
@@ -148,9 +206,14 @@ def main() -> None:
     else:
         raise ValueError("Provide either --ckpt or --arch")
 
-    rw, rh = (int(v) for v in args.ref_size.lower().split("x"))
-    info = export_asr2(model, args.out, args.scale, dump_ref=args.dump_ref, ref_size=(rw, rh))
-    print(info)
+    if args.out is not None:
+        rw, rh = (int(v) for v in args.ref_size.lower().split("x"))
+        info = export_asr2(model, args.out, args.scale, dump_ref=args.dump_ref, ref_size=(rw, rh))
+        print(info)
+    if args.safetensors is not None:
+        print(export_v2_safetensors(model, args.safetensors, args.scale, fp16=False, step=ck_step, arch=ck_arch))
+    if args.safetensors_fp16 is not None:
+        print(export_v2_safetensors(model, args.safetensors_fp16, args.scale, fp16=True, step=ck_step, arch=ck_arch))
 
 
 if __name__ == "__main__":

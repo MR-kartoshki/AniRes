@@ -212,7 +212,21 @@ Full JSON in [phase6-perceptual-ablations.json](../experiments/phase6-perceptual
 | `AniRes v2 2x` S1 (`fidelity`) | **`67.46`** | **`35.153`** `/ 0.2943 / 0.1742` | `32.318 / 0.3290 / 0.2158` | **`32.321 / 0.1488 / 0.1042`** | **`31.823`** `/ 0.3614 / 0.2073` | **`0.03159 / 0.01098`** | **`0.006465`** |
 | **`AniRes v2 2x` S2 (`dists_lpips`)** | **`67.46`** | `35.080 / 0.2731 / 0.1523` | `32.282 /` **`0.3145`** `/ 0.1991` | `32.313 / 0.1662 / 0.1054` | `31.811 / 0.3298 / 0.1746` | `0.03185 / 0.01104` | `0.006594` |
 
+---
+
+## Phase 8: Final `2x`/`3x`/`4x` Production Benchmarks & Release Prep
+
+All three scales completed cleanly under `systemd` (`Result=success`, `NRestarts=0`) and passed native `anires verify` (`2x`: `65.97 dB`, `3x`: `62.50 dB`, `4x`: `65.07 dB`) and FP32 folded `.safetensors` round-trip parity (`max_diff = 0.00e+00`). Full JSON: [v2-final-benchmarks.json](../experiments/v2-final-benchmarks.json).
+
+- **2x** (`WSR-Exp64/128-B4-NoGate`, `625k`): `v2 S2` beats `v1` on CRF22 (`35.080` vs `35.049`, `LPIPSv 0.2731` vs `0.2939`, `DISTS 0.1523` vs `0.1800`), `CelAnime` (`+0.838 dB`), and `Berserk` (`+0.734 dB`, `-0.0370` LPIPSv). Small-sample blind feedback vs `AnimeJaNai V3.1 Balanced` (2 reviewers, 10 pairs each): **`14-3` combined** (`6-1` with 3 ties, and `8-2`).
+- **3x** (`WSR-Exp128/192-B3`, `1.52M`): `v2 S2` beats `v1` on CRF22 (`+0.210 dB`, `-0.0250` LPIPSv, `-0.0348` DISTS) and CRF28 (`+0.268 dB`, `-0.0217` LPIPSv, `-0.0317` DISTS).
+- **4x** (`WSR-Exp128/256-B4`, `2.66M`): `v2 S2` beats `v1` on CRF22 (`+0.147 dB`, `-0.0226` LPIPSv, `-0.0317` DISTS), CRF28 (`+0.204 dB`, `-0.0193` LPIPSv, `-0.0282` DISTS), and crushes `v1` on genuine `4xDBZ_Scans` (`+3.298 dB`: `30.788` vs `27.490`, **`-0.0878` LPIPSv**, **`-0.0804` DISTS**).
+- **Sustained 2+ Minute Real-Anime E2E Investigation** ([v2-sustained-e2e-benchmarks.json](../experiments/v2-sustained-e2e-benchmarks.json), `--no-cache`, `hevc_nvenc p4 bf=3 cq=23`, `210 W` TDP): the earlier 180-frame `testsrc2` drop (`58.9 / 54.9 / 56.4 FPS`) was caused by cold boost plus `0.25 - 0.30s` FFmpeg/CUDA/NVENC init and flush overhead over only 3 seconds, not a weight or kernel regression. Sustained steady-state results:
+  - `v2 2x`: **`69.03` / `67.55 FPS`** steady (`68.71` / `67.21` wall, `init/flush 0.25 - 0.27s`) vs `v1 2x` `59.83 FPS` steady.
+  - `v2 3x`: **`60.09` / `59.90 FPS`** steady (`59.83` / `59.64` wall, `init/flush 0.26 - 0.27s`, `99.5 - 99.9%` GPU util, `210 W`).
+  - `v2 4x`: **`63.76` / `63.30 FPS`** steady (`63.47` / `63.01` wall, `init/flush 0.26s`).
+- **CLI & Release**: `upscale-4k` updated to default to v2 with `--v1` fallback (verified across `1080p`, `720p`, `540p`, and `--v1`). Release package staged locally (v1 untouched, awaiting approval to publish).
+
 ## Next Steps
 
-1. Finish `3x WSR-Exp128/192-B3` (`100k` fidelity + `25k` sparse `dists_lpips`, currently running under `systemd`) and `4x WSR-Exp128/256-B4` (`100k` + `25k`).
-2. Benchmark converged `3x` and `4x` against `AniRes v1` and competitors, verify `.asr` parity, and prepare final v2 release assets.
+1. Await user approval before publishing `v2` GitHub release, Hugging Face weights (`MR-kartoshki/AniRes-v2`), and updating draft Spandrel/OpenModelDB PRs.

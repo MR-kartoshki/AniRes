@@ -1,25 +1,56 @@
 # AniRes
 
 > [!NOTE]
-> **Branch `v2` (Active Development)**: This branch hosts AniRes v2 (`ASR2` `p=2` `WSR-Exp`, `41 - 50 TFLOP/s` SM80+ native CUDA kernels, curated real-paired mixes, confidence-weighted ramped temporal consistency, and sparse `DISTS+LPIPS` Stage 2 fine-tuning). **`2x` production training is complete and verified (`67.46 FPS` E2E 4K on RTX 3060 Ti).** `3x` and `4x` production runs are currently training. Follow live milestones in **[docs/V2_PROGRESS.md](docs/V2_PROGRESS.md)** and **[docs/V2_DESIGN.md](docs/V2_DESIGN.md)**. For the stable published v1.0.0 release, see branch `main` and tag `v1.0.0`.
+> **AniRes v2.0.0**: Now live across **`2x`, `3x`, and `4x`** with **`~60-69 FPS` sustained end-to-end 4K** on an RTX 3060 Ti (`ASR2` `p=2` `WSR-Exp`, `40 - 46 TFLOP/s` SM80+ native CUDA kernels, curated real-paired mixes, confidence-weighted ramped temporal consistency, and sparse `DISTS+LPIPS` Stage 2 fine-tuning). Full development record in **[docs/V2_PROGRESS.md](docs/V2_PROGRESS.md)** and **[docs/V2_DESIGN.md](docs/V2_DESIGN.md)**. Weights: **[MR-kartoshki/AniRes-v2](https://huggingface.co/MR-kartoshki/AniRes-v2)** (previous stable **[v1.0.0](https://github.com/MR-kartoshki/AniRes/releases/tag/v1.0.0)** / **[MR-kartoshki/AniRes-v1](https://huggingface.co/MR-kartoshki/AniRes-v1)** preserved).
 
-## AniRes v2 `2x` Preview Benchmarks (RTX 3060 Ti, `1080p -> 4K`)
+## AniRes v2 Production Benchmarks (`RTX 3060 Ti`, `sm_86`)
 
-`WSR-Exp64/128-B4-NoGate` (`625k` folded params, `1.2 MB` FP16 `.asr`, `65.97 dB` native parity vs PyTorch FP32). All speeds measured uncached on RTX 3060 Ti (`hevc_nvenc p4 bf=3 cq=23`, no held-frame reuse). Perceptual metrics use official-weight **LPIPS-VGG** and **DISTS** (lower is better).
+All three scales exported to both native `ASR2` FP16 `.asr` (`62.50 - 65.97 dB` parity vs PyTorch FP32) and folded `.safetensors` (`0.00e+00` bit-for-bit FP32 parity). Full JSONs: [v2-sustained-e2e-benchmarks.json](experiments/v2-sustained-e2e-benchmarks.json) and [v2-final-benchmarks.json](experiments/v2-final-benchmarks.json).
 
-| Model | E2E 4K FPS | CRF22 PSNR / LPIPSv / DISTS | CRF28 PSNR / LPIPSv / DISTS | CelAnime V1 PSNR / LPIPSv / DISTS | Berserk PSNR / LPIPSv / DISTS | Edge / Chroma | TempMAE |
-| --- | ---: | --- | --- | --- | --- | --- | ---: |
-| `AnimeJaNai V3.1 Perf` (`SPANF3 b5f48`) | `74.47` | `33.906 / 0.2743 / 0.1514` | `31.691 / 0.3320 / 0.1964` | `31.360 / 0.2368 / 0.1430` | `31.404 / 0.3317 / 0.1683` | `0.03395 / 0.01223` | `0.007313` |
-| `AnimeJaNai V3.1 Bal` (`SPANF3 b8f64`) | `36.93` | `34.000 /` **`0.2700 / 0.1475`** | `31.808 / 0.3286 /` **`0.1908`** | `31.441 / 0.2350 / 0.1430` | `31.459 /` **`0.3279 / 0.1654`** | `0.03391 / 0.01204` | `0.007294` |
-| `AniRes v1 2x` (published `178k`) | `~59.0` | `35.049 / 0.2939 / 0.1800` | **`32.455`** `/ 0.3339 / 0.2122` | `31.475 / 0.1647 / 0.1085` | `31.077 / 0.3668 / 0.2134` | `0.03287 / 0.01118` | `0.006506` |
-| `AniRes v2 2x` Stage 1 (`fidelity`, `110k`) | **`67.46`** | **`35.153`** `/ 0.2943 / 0.1742` | `32.318 / 0.3290 / 0.2158` | **`32.321 / 0.1488 / 0.1042`** | **`31.823`** `/ 0.3614 / 0.2073` | **`0.03159 / 0.01098`** | **`0.006465`** |
-| **`AniRes v2 2x` Stage 2 (`dists_lpips`, prod)** | **`67.46`** | `35.080 / 0.2731 / 0.1523` | `32.282 /` **`0.3145`** `/ 0.1991` | `32.313 / 0.1662 / 0.1054` | `31.811 / 0.3298 / 0.1746` | `0.03185 / 0.01104` | `0.006594` |
+### 1. Sustained Real-Anime Uncached E2E 4K Throughput (Measured, `120 - 125s`)
 
-**Takeaways vs `AnimeJaNai V3.1 Balanced` (`36.93 FPS`)**:
-- **`1.83x` faster E2E 4K** (`67.46` vs `36.93 FPS`) on the same RTX 3060 Ti.
-- **`+1.08 dB` PSNR**, `-9.6%` lower temporal flicker (`TempMAE 0.006594` vs `0.007294`), sharper edges (`0.03185` vs `0.03391`), and tighter chroma (`0.01104` vs `0.01204`) on controlled CRF 22 while matching perceptual quality (`LPIPSv 0.2731` vs `0.2700`, `DISTS 0.1523` vs `0.1475`).
-- Beats `Balanced` on **hard CRF 28** (`+0.47 dB` PSNR, **`-0.0141` LPIPS-VGG**), **genuine cel anime** (`+0.87 dB` PSNR, **`-0.0688` LPIPS-VGG**, **`-0.0376` DISTS**), and **grainy Blu-ray/DVD Berserk** (`+0.35 dB` PSNR, `LPIPSv 0.3298` vs `0.3279`).
-- Beats published **AniRes v1 2x** while running **`~14%` faster** (`+0.73 to +0.84 dB` on real paired sets, `-0.0208` LPIPS-VGG and `-0.0277` DISTS on CRF 22, `-0.0370` LPIPS-VGG and `-0.0388` DISTS on Berserk).
+Measured on two 2+ minute real-anime H.264 clips (`Clip A`: `125s / 3,750f`, `Clip B`: `120s / 3,600f`; `hevc_nvenc p4 bf=3 cq=23`, `--no-cache`). Initialization and encoder flush (`0.25 - 0.30s`) are separated from steady-state loop FPS.
+
+| Scale | Model | Clip A Steady / Wall FPS | Clip B Steady / Wall FPS | Init + Flush | Clocks / Power / Temp |
+| --- | --- | ---: | ---: | ---: | --- |
+| **`2x`** | **`AniRes v2 2x`** (`625k`) | **`69.03`** / `68.71` (`54.33s`) | **`67.55`** / `67.21` (`53.30s`) | `0.25 - 0.27s` | `1739 - 1760 MHz`, `210 W`, `64 - 69 C` |
+| `2x` | `AniRes v1 2x` (`148k`) | `59.83` / `59.55` (`62.67s`) | - | `0.30s` | `1637 MHz`, `207 W`, `70 C` |
+| **`3x`** | **`AniRes v2 3x`** (`1.52M`) | **`60.09`** / `59.83` (`62.41s`) | **`59.90`** / `59.64` (`60.10s`) | `0.26 - 0.27s` | `1753 - 1762 MHz`, `210 W`, `71 C` |
+| **`4x`** | **`AniRes v2 4x`** (`2.66M`) | **`63.76`** / `63.47` (`58.82s`) | **`63.30`** / `63.01` (`56.87s`) | `0.26s` | `1765 - 1771 MHz`, `210 W`, `72 C` |
+
+*200-frame synthetic neural ceiling (`anires bench`, `P2`, `210 W`): `2x` `14.32 ms` (`69.82 FPS`, `46.38 TFLOP/s`), `3x` `16.22 ms` (`61.64 FPS`, `43.02 TFLOP/s`), `4x` `15.42 ms` (`64.86 FPS`, `44.71 TFLOP/s`). Short 180-frame `testsrc2` runs including cold init/flush measured lower (`58.91 / 54.94 / 56.39 FPS`) because `~0.26s` startup accounts for ~9% of a 3-second run.*
+
+### 2. Quantitative Quality & Perceptual Benchmarks (`2x`, `3x`, `4x`)
+
+#### `2x` (`1080p -> 4K`, `WSR-Exp64/128-B4-NoGate`, `625k`)
+
+| Model | CRF22 PSNR / LPIPSv / DISTS | CRF28 PSNR / LPIPSv / DISTS | CelAnime PSNR / LPIPSv / DISTS | Berserk PSNR / LPIPSv / DISTS | TempMAE |
+| --- | --- | --- | --- | --- | ---: |
+| `AnimeJaNai V3.1 Perf` (`74.47 FPS` E2E*) | `33.906 / 0.2743 / 0.1514` | `31.691 / 0.3320 / 0.1964` | `31.360 / 0.2368 / 0.1430` | `31.404 / 0.3317 / 0.1683` | `0.007313` |
+| `AnimeJaNai V3.1 Bal` (`36.93 FPS` E2E*) | `34.000 /` **`0.2700 / 0.1475`** | `31.808 / 0.3286 /` **`0.1908`** | `31.441 / 0.2350 / 0.1430` | `31.459 /` **`0.3279 / 0.1654`** | `0.007294` |
+| `AniRes v1 2x` | `35.049 / 0.2939 / 0.1800` | **`32.455`** `/ 0.3339 / 0.2122` | `31.475 / 0.1647 / 0.1085` | `31.077 / 0.3668 / 0.2134` | `0.006506` |
+| `AniRes v2 2x` S1 (`fidelity`) | **`35.153`** `/ 0.2943 / 0.1742` | `32.318 / 0.3290 / 0.2158` | **`32.321 / 0.1488 / 0.1042`** | **`31.823`** `/ 0.3614 / 0.2073` | **`0.006465`** |
+| **`AniRes v2 2x` S2 (`dists_lpips`)** | `35.080 / 0.2731 / 0.1523` | `32.282 /` **`0.3145`** `/ 0.1991` | `32.313 / 0.1662 / 0.1054` | `31.811 / 0.3298 / 0.1746` | `0.006594` |
+
+*\*AnimeJaNai V3.1 E2E speeds are from the earlier 180-frame `libaji_cuda.so` benchmark (`competitor-animejanai.json`), not the 2-minute clips above.*
+
+**Small-sample blind feedback** (informal, 2 reviewers, 10 randomized `slow.pics` pairs each comparing `AniRes v2 2x` S2 vs `AnimeJaNai V3.1 Balanced`): Reviewer 1 picked **`6-1` (`3` ties/mixed)**, Reviewer 2 picked **`8-2`** (`14-3` combined on decided pairs). Reviewers noted occasional slight sharpening overshoot on tiny high-contrast text and stronger 35mm grain preference for `Balanced` on one Berserk clip.
+
+#### `3x` (`720p -> 4K`, `WSR-Exp128/192-B3`, `1.52M`)
+
+| Model | CRF22 PSNR / Y-SSIM / LPIPSv / DISTS | CRF28 PSNR / LPIPSv / DISTS | TempMAE |
+| --- | --- | --- | ---: |
+| `Bicubic` | `31.867 / 0.8910 / 0.3488 / 0.2130` | `29.440 / 0.3962 / 0.2599` | - |
+| `AniRes v1 3x` (`77.24 FPS` 180f E2E) | `32.870 / 0.9009 / 0.3380 / 0.2178` | `30.036 / 0.3737 / 0.2589` | **`0.007303`** |
+| **`AniRes v2 3x` S2 (`dists_lpips`)** | **`33.080 / 0.9009 / 0.3130 / 0.1830`** | **`30.304 / 0.3520 / 0.2272`** | `0.007374` |
+
+#### `4x` (`540p -> 4K`, `WSR-Exp128/256-B4`, `2.66M`)
+
+| Model | CRF22 PSNR / Y-SSIM / LPIPSv / DISTS | CRF28 PSNR / LPIPSv / DISTS | `4xDBZ_Scans` PSNR / LPIPSv / DISTS | TempMAE |
+| --- | --- | --- | --- | ---: |
+| `Bicubic` | `30.759 / 0.8602 / 0.3801 / 0.2553` | `28.124 / 0.4246 / 0.2974` | `28.597 / 0.3820 / 0.2299` | - |
+| `AniRes v1 4x` (`80.12 FPS` 180f E2E) | `31.651 / 0.8726 / 0.3597 / 0.2506` | `28.637 / 0.3932 / 0.2823` | `27.490 / 0.3883 / 0.2286` | **`0.007958`** |
+| **`AniRes v2 4x` S2 (`dists_lpips`)** | **`31.798`** `/ 0.8723 /` **`0.3371 / 0.2189`** | **`28.841 / 0.3739 / 0.2541`** | **`30.788 / 0.3005 / 0.1482`** | `0.007985` |
 
 ---
 
