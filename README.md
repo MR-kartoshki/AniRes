@@ -21,19 +21,31 @@ Weights are frozen model soups blending `v2.0.0` and `v2.1` refinement checkpoin
 
 ## Visual Comparisons
 
-Generated from **Sol Levante** (Netflix and Production I.G, [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/), frame `00895`). The 4K reference is downscaled to `1080p`, `720p`, or `540p`, encoded with H.264 CRF 22 (BT.709), then upscaled back to 4K (`384x384` native 4K crop at `x=768, y=1072`). Single-crop PSNR values are reported honestly and are sensitive to slight grain smoothing.
+Generated from **Sol Levante** (Netflix and Production I.G, [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/)). Each 4K reference is downscaled to `1080p`, `720p`, or `540p`, encoded with H.264 CRF 22 (BT.709), then upscaled back to 4K (`480x480` native 4K crops). Panels compare **`AnimeJaNai V3.1 Balanced | AniRes v2.0 | AniRes v2.1 | Reference 4K`**. Because `AnimeJaNai V3.1 Balanced` is a native `2x` model, `3x` uses chained `2x -> 2x` (`720p -> 1440p -> 2880p`) downscaled to `2160p`, and `4x` uses chained `2x -> 2x` (`540p -> 1080p -> 2160p`).
 
 ### `2x` (`1080p -> 2160p`)
 
-![AniRes v2.1 2x comparison](docs/assets/v21-comparison-2x.png)
+![AniRes v2.1 2x character eye comparison](docs/assets/v21-2x-scene1-character.png)
+
+![AniRes v2.1 2x warrior comparison](docs/assets/v21-2x-scene2-warrior.png)
+
+![AniRes v2.1 2x golem comparison](docs/assets/v21-2x-scene3-golem.png)
 
 ### `3x` (`720p -> 2160p`)
 
-![AniRes v2.1 3x comparison](docs/assets/v21-comparison-3x.png)
+![AniRes v2.1 3x character eye comparison](docs/assets/v21-3x-scene1-character.png)
+
+![AniRes v2.1 3x warrior comparison](docs/assets/v21-3x-scene2-warrior.png)
+
+![AniRes v2.1 3x golem comparison](docs/assets/v21-3x-scene3-golem.png)
 
 ### `4x` (`540p -> 2160p`)
 
-![AniRes v2.1 4x comparison](docs/assets/v21-comparison-4x.png)
+![AniRes v2.1 4x character eye comparison](docs/assets/v21-4x-scene1-character.png)
+
+![AniRes v2.1 4x warrior comparison](docs/assets/v21-4x-scene2-warrior.png)
+
+![AniRes v2.1 4x golem comparison](docs/assets/v21-4x-scene3-golem.png)
 
 ## Held-Out Quality Benchmarks (`v2.1` vs `v2.0`)
 
