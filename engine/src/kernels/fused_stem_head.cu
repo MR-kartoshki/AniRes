@@ -626,7 +626,11 @@ __global__ void head_simt_fp32_kernel(
                         nv = fmaf(rgb_s[c][ky][kx], __half2float(__ldg(&wn[ky * 3 + kx])), nv);
                     }
                 }
-                rgb[c] = fminf(fmaxf(res_v[oc] + nv, 0.0f), 1.0f);
+                if constexpr (TO_SURFACE) {
+                    rgb[c] = fminf(fmaxf(res_v[oc] + nv, 0.0f), 1.0f);
+                } else {
+                    rgb[c] = res_v[oc] + nv;
+                }
             }
             out_r[p_i] = rgb[0];
             out_g[p_i] = rgb[1];

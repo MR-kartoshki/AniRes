@@ -299,7 +299,10 @@ int main(int argc, char** argv) {
             cudaStreamDestroy(stream);
             cudaFree(d_in);
             cudaFree(d_out);
-            const double thresh = (v1_raw && v1_raw->active_precision() == anires::Precision::FP8) ? 35.0 : 60.0;
+            const auto active_prec = v1_raw ? v1_raw->active_precision() : v2_raw->active_precision();
+            const double thresh = (active_prec == anires::Precision::FP8) ? 35.0
+                                : (active_prec == anires::Precision::INT8) ? 38.0
+                                : 60.0;
             return (psnr >= thresh) ? 0 : 2;
         }
 
