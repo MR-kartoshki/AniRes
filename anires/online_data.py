@@ -74,7 +74,7 @@ def online_batches(groups, root, scale, crop, batch, seed, workers, temporal, st
 
 def _fast_worker(worker_id, compact_groups, root_str, scale, crop, batch,
                  seed, start_step, crops_per_image, out_queue, stop_event,
-                 tiled_codec=False, fast_decode=False, super_batch=0):
+                 tiled_codec=False, fast_decode=False, super_batch=0, prod_degrade=False):
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     Image.MAX_IMAGE_PIXELS = None
@@ -127,7 +127,7 @@ def _fast_worker(worker_id, compact_groups, root_str, scale, crop, batch,
         hr_batch = [pool[i] for i in idxs]
         pool = [item for i, item in enumerate(pool) if i not in idx_set]
         try:
-            lr_all, hr_all = degrade_spatial_batch(hr_batch, scale, rng, tiled_codec=tiled_codec)
+            lr_all, hr_all = degrade_spatial_batch(hr_batch, scale, rng, tiled_codec=tiled_codec, prod_degrade=prod_degrade)
         except Exception:
             continue
         # Output contiguous NHWC uint8 batch slices; GPU converts to channels_last efficiently.
@@ -144,7 +144,7 @@ def _fast_worker(worker_id, compact_groups, root_str, scale, crop, batch,
 
 def fast_online_batches(groups, root, scale, crop, batch, seed, workers,
                         crops_per_image=4, prefetch=8, start_step=0,
-                        tiled_codec=False, fast_decode=False, super_batch=0):
+                        tiled_codec=False, fast_decode=False, super_batch=0, prod_degrade=False):
     """High-throughput multiprocess online loader with multi-crop decode amortization
     and intra-only batched ffmpeg codec degradation.
     """
@@ -166,7 +166,7 @@ def fast_online_batches(groups, root, scale, crop, batch, seed, workers,
             target=_fast_worker,
             args=(wid, compact_groups, str(root), scale, crop, batch,
                   seed, start_step, crops_per_image, out_queue, stop_event,
-                  tiled_codec, fast_decode, super_batch),
+                  tiled_codec, fast_decode, super_batch, prod_degrade),
             daemon=True,
         )
         for wid in range(workers)

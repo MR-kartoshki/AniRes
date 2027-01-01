@@ -127,7 +127,7 @@ def codec_roundtrip_tiled(frames, codec, pixel_format, crf, grid=4):
     return out
 
 
-def degrade_spatial_batch(hr_list, scale, rng, max_codec_group=256, tiled_codec=False):
+def degrade_spatial_batch(hr_list, scale, rng, max_codec_group=256, tiled_codec=False, prod_degrade=False):
     """Degrade N independent HR spatial crops with batched intra-only codec encoding.
 
     Returns (lr_array, hr_array) shaped (N, C_h, C_w, 3) and (N, C_h*scale, C_w*scale, 3)
@@ -139,19 +139,30 @@ def degrade_spatial_batch(hr_list, scale, rng, max_codec_group=256, tiled_codec=
     h, w, _ = hr_list[0].shape
     lr_size = (w // scale, h // scale)
     lr_buf = np.empty((n, lr_size[1], lr_size[0], 3), dtype=np.uint8)
-    kernels = (Image.Resampling.BOX, Image.Resampling.BICUBIC, Image.Resampling.LANCZOS)
-    arms = rng.choice(4, size=n, p=[.15, .45, .30, .10])
+    if prod_degrade:
+        kernels = (Image.Resampling.BOX, Image.Resampling.BILINEAR, Image.Resampling.BICUBIC, Image.Resampling.LANCZOS)
+        arm_probs = [.12, .58, .20, .10]
+    else:
+        kernels = (Image.Resampling.BOX, Image.Resampling.BICUBIC, Image.Resampling.LANCZOS)
+        arm_probs = [.15, .45, .30, .10]
+    arms = rng.choice(4, size=n, p=arm_probs)
     moderate_idx = []
     severe_idx = []
 
     for i, frame in enumerate(hr_list):
         arm = int(arms[i])
-        kernel = kernels[int(rng.integers(3))]
+        kernel = kernels[int(rng.integers(len(kernels)))]
         img = Image.fromarray(frame)
         if arm in (1, 2):
-            blur = rng.uniform(0, .8 if arm == 1 else 1.2) * scale
+            if prod_degrade:
+                blur = rng.uniform(0, .45 if arm == 1 else .9) * scale
+            else:
+                blur = rng.uniform(0, .8 if arm == 1 else 1.2) * scale
             if blur:
                 img = img.filter(ImageFilter.GaussianBlur(blur))
+        if prod_degrade and arm == 1 and rng.random() < .25:
+            pct = int(rng.integers(40, 111))
+            img = img.filter(ImageFilter.UnsharpMask(radius=1.0, percent=pct, threshold=3))
         img = img.resize(lr_size, kernel)
         if arm == 2:
             factor = rng.uniform(.65, 1)

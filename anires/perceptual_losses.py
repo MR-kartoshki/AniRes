@@ -163,3 +163,175 @@ def d_hinge_loss(real_logits: torch.Tensor, fake_logits: torch.Tensor) -> torch.
 
 def g_hinge_loss(fake_logits: torch.Tensor) -> torch.Tensor:
     return -fake_logits.mean()
+
+
+class LocalGrainLoss(nn.Module):
+    """Coherence-weighted local grain loss with asymmetric clean-flat penalty and shift-invariant deblocking."""
+
+    def __init__(self, kernel: int = 8, clean_penalty: float = 4.0, deblock_weight: float = 0.5) -> None:
+        super().__init__()
+        self.kernel = kernel
+        self.clean_penalty = clean_penalty
+        self.deblock_weight = deblock_weight
+
+    def forward(self, pred_01: torch.Tensor, target_01: torch.Tensor) -> torch.Tensor:
+        p = pred_01.float()
+        t = target_01.float()
+        py = 0.2126 * p[:, 0:1] + 0.7152 * p[:, 1:2] + 0.0722 * p[:, 2:3]
+        ty = 0.2126 * t[:, 0:1] + 0.7152 * t[:, 1:2] + 0.0722 * t[:, 2:3]
+        k = self.kernel
+        mp = F.avg_pool2d(py, k, stride=k)
+        mt = F.avg_pool2d(ty, k, stride=k)
+        vp = (F.avg_pool2d(py * py, k, stride=k) - mp * mp).clamp_min(1e-8)
+        vt = (F.avg_pool2d(ty * ty, k, stride=k) - mt * mt).clamp_min(1e-8)
+        sp = torch.sqrt(vp)
+        st = torch.sqrt(vt)
+        # Structure-tensor coherence distinguishes isotropic film grain (C~0) from fine linework/ringing (C~1).
+        ty_pad = F.pad(ty, (1, 1, 1, 1), mode="replicate")
+        st_gx = ty_pad[..., 1:-1, 2:] - ty_pad[..., 1:-1, :-2]
+        st_gy = ty_pad[..., 2:, 1:-1] - ty_pad[..., :-2, 1:-1]
+        jxx = F.avg_pool2d(st_gx * st_gx, k, stride=k)
+        jyy = F.avg_pool2d(st_gy * st_gy, k, stride=k)
+        jxy = F.avg_pool2d(st_gx * st_gy, k, stride=k)
+        coherence = torch.sqrt(((jxx - jyy).square() + 4.0 * jxy.square()).clamp_min(1e-12)) / (
+            jxx + jyy + 1e-6
+        )
+        grain_mask = ((st > 0.006) & (st < 0.06)).float() * (1.0 - coherence.clamp(0.0, 1.0))
+        grain_term = ((sp - st).abs() * grain_mask).mean()
+        clean_mask = (st < 0.004).float()
+        clean_term = self.clean_penalty * (F.relu(sp - st) * clean_mask).mean()
+        deblock_term = p.new_tensor(0.0)
+        if self.deblock_weight > 0.0 and py.shape[-1] > 1 and py.shape[-2] > 1:
+            cm_px = F.interpolate(clean_mask, size=py.shape[-2:], mode="nearest")
+            gx_p = (py[..., :, 1:] - py[..., :, :-1]).abs()
+            gx_t = (ty[..., :, 1:] - ty[..., :, :-1]).abs()
+            gy_p = (py[..., 1:, :] - py[..., :-1, :]).abs()
+            gy_t = (ty[..., 1:, :] - ty[..., :-1, :]).abs()
+            cm_x = cm_px[..., :, 1:] * cm_px[..., :, :-1]
+            cm_y = cm_px[..., 1:, :] * cm_px[..., :-1, :]
+            ex = (F.relu(gx_p - gx_t) * cm_x).mean()
+            ey = (F.relu(gy_p - gy_t) * cm_y).mean()
+            s2_term = p.new_tensor(0.0)
+            if py.shape[-1] > 2 and py.shape[-2] > 2:
+                gx2_p = (py[..., :, 2:] - py[..., :, :-2]).abs()
+                gx2_t = (ty[..., :, 2:] - ty[..., :, :-2]).abs()
+                gy2_p = (py[..., 2:, :] - py[..., :-2, :]).abs()
+                gy2_t = (ty[..., 2:, :] - ty[..., :-2, :]).abs()
+                cm_x2 = cm_px[..., :, 2:] * cm_px[..., :, :-2]
+                cm_y2 = cm_px[..., 2:, :] * cm_px[..., :-2, :]
+                s2_term = 0.5 * ((F.relu(gx2_p - gx2_t) * cm_x2).mean() + (F.relu(gy2_p - gy2_t) * cm_y2).mean())
+            deblock_term = self.deblock_weight * (0.35 * (ex + ey) + 0.30 * s2_term)
+        return grain_term + clean_term + deblock_term
+
+
+class DarkRegionLoss(nn.Module):
+    """Shadow-weighted L1 + gradient loss targeting crushed dark regions without shifting global brightness/chroma."""
+
+    def __init__(self, boost: float = 1.5, grad_weight: float = 0.5) -> None:
+        super().__init__()
+        self.boost = boost
+        self.grad_weight = grad_weight
+
+    def forward(self, pred_01: torch.Tensor, target_01: torch.Tensor) -> torch.Tensor:
+        p = pred_01.float()
+        t = target_01.float()
+        ty = 0.2126 * t[:, 0:1] + 0.7152 * t[:, 1:2] + 0.0722 * t[:, 2:3]
+        w = 1.0 + self.boost * (1.0 - ty.clamp(0.0, 1.0)).square()
+        l1 = ((p - t).abs() * w).mean()
+        if self.grad_weight <= 0.0:
+            return l1
+        py = 0.2126 * p[:, 0:1] + 0.7152 * p[:, 1:2] + 0.0722 * p[:, 2:3]
+        wx = w[..., :, 1:]
+        wy = w[..., 1:, :]
+        gx = ((py[..., :, 1:] - py[..., :, :-1]) - (ty[..., :, 1:] - ty[..., :, :-1])).abs() * wx
+        gy = ((py[..., 1:, :] - py[..., :-1, :]) - (ty[..., 1:, :] - ty[..., :-1, :])).abs() * wy
+        return l1 + self.grad_weight * 0.5 * (gx.mean() + gy.mean())
+
+
+class MultiBandFrequencyLoss(nn.Module):
+    """GT-anchored radial FFT loss splitting mid-band structure from texture-masked high-band detail."""
+
+    def __init__(self, kernel: int = 8) -> None:
+        super().__init__()
+        self.kernel = kernel
+        self._mask_cache: dict[tuple[int, int, str], tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def _bands(self, h: int, w: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (h, w, str(device))
+        cached = self._mask_cache.get(key)
+        if cached is not None:
+            return cached
+        fy = torch.fft.fftfreq(h, device=device, dtype=torch.float32)[:, None] / 0.5
+        fx = torch.fft.rfftfreq(w, device=device, dtype=torch.float32)[None, :] / 0.5
+        r = torch.sqrt(fy * fy + fx * fx)
+        mid = ((r >= 0.12) & (r < 0.40)).float()[None, None]
+        high = ((r >= 0.40) & (r <= 0.85)).float()[None, None]
+        self._mask_cache[key] = (mid, high)
+        return mid, high
+
+    @staticmethod
+    def _log_amp(x: torch.Tensor) -> torch.Tensor:
+        f = torch.fft.rfft2(x, norm="ortho")
+        return torch.log1p(torch.sqrt(f.real.square() + f.imag.square() + 1e-8))
+
+    def forward(self, pred_01: torch.Tensor, target_01: torch.Tensor) -> torch.Tensor:
+        p = pred_01.float()
+        t = target_01.float()
+        _, _, h, w = p.shape
+        mid_mask, high_mask = self._bands(h, w, p.device)
+        diff_full = (self._log_amp(p) - self._log_amp(t)).abs()
+        mid_l1 = (diff_full * mid_mask).sum() / mid_mask.sum().clamp_min(1.0) / (p.shape[0] * p.shape[1])
+
+        ty = 0.2126 * t[:, 0:1] + 0.7152 * t[:, 1:2] + 0.0722 * t[:, 2:3]
+        k = self.kernel
+        mt = F.avg_pool2d(ty, k, stride=k)
+        vt = (F.avg_pool2d(ty * ty, k, stride=k) - mt * mt).clamp_min(1e-8)
+        st = torch.sqrt(vt)
+        tex_mask = ((st > 0.006) & (st < 0.06)).float()
+        tex_px = F.interpolate(tex_mask, size=(h, w), mode="nearest")
+        diff_tex = (self._log_amp(p * tex_px) - self._log_amp(t * tex_px)).abs()
+        high_l1 = (diff_tex * high_mask).sum() / high_mask.sum().clamp_min(1.0) / (p.shape[0] * p.shape[1])
+        return 0.5 * mid_l1 + 0.5 * high_l1
+
+
+class WaveletDetailLoss(nn.Module):
+    """1-level 2D Haar DWT loss: full LH/HL linework, texture-masked HH, asymmetric clean-flat HH penalty."""
+
+    def __init__(self, kernel: int = 8, clean_penalty: float = 4.0) -> None:
+        super().__init__()
+        self.kernel = kernel
+        self.clean_penalty = clean_penalty
+        ll = torch.tensor([[0.5, 0.5], [0.5, 0.5]])
+        lh = torch.tensor([[-0.5, -0.5], [0.5, 0.5]])
+        hl = torch.tensor([[-0.5, 0.5], [-0.5, 0.5]])
+        hh = torch.tensor([[0.5, -0.5], [-0.5, 0.5]])
+        filters = torch.stack([ll, lh, hl, hh], dim=0).unsqueeze(1)  # (4,1,2,2)
+        self.register_buffer("haar", filters)
+
+    def _dwt_y(self, y: torch.Tensor) -> torch.Tensor:
+        h, w = y.shape[-2], y.shape[-1]
+        y = y[..., : (h // 2) * 2, : (w // 2) * 2]
+        return F.conv2d(y, self.haar.to(device=y.device, dtype=y.dtype), stride=2)
+
+    def forward(self, pred_01: torch.Tensor, target_01: torch.Tensor) -> torch.Tensor:
+        p = pred_01.float()
+        t = target_01.float()
+        py = 0.2126 * p[:, 0:1] + 0.7152 * p[:, 1:2] + 0.0722 * p[:, 2:3]
+        ty = 0.2126 * t[:, 0:1] + 0.7152 * t[:, 1:2] + 0.0722 * t[:, 2:3]
+        wp = self._dwt_y(py)
+        wt = self._dwt_y(ty)
+        # Directional detail bands (LH, HL) across full crop
+        dir_l1 = 0.5 * ((wp[:, 1:2] - wt[:, 1:2]).abs().mean() + (wp[:, 2:3] - wt[:, 2:3]).abs().mean())
+        # Diagonal high-frequency band (HH) gated by target 8x8 local std at half-res (4x4)
+        k2 = max(2, self.kernel // 2)
+        ty_d = ty[..., : (ty.shape[-2] // 2) * 2, : (ty.shape[-1] // 2) * 2]
+        ll_t = wt[:, 0:1] * 0.5
+        mt = F.avg_pool2d(ll_t, k2, stride=k2)
+        vt = (F.avg_pool2d(ll_t * ll_t, k2, stride=k2) - mt * mt).clamp_min(1e-8)
+        st = torch.sqrt(vt)
+        tex_m = F.interpolate(((st > 0.006) & (st < 0.06)).float(), size=wp.shape[-2:], mode="nearest")
+        cln_m = F.interpolate((st < 0.004).float(), size=wp.shape[-2:], mode="nearest")
+        hh_p, hh_t = wp[:, 3:4], wt[:, 3:4]
+        hh_tex = ((hh_p - hh_t).abs() * tex_m).mean()
+        hh_cln = self.clean_penalty * (F.relu(hh_p.abs() - hh_t.abs()) * cln_m).mean()
+        return dir_l1 + hh_tex + hh_cln

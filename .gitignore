@@ -1,5 +1,6 @@
 # Build & artifacts
 engine/build/
+engine/build-cu129/
 build/
 *.o
 *.a

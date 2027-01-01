@@ -1,0 +1,80 @@
+{
+  "crf22_std": {
+    "v20_prod": {
+      "rgb_psnr": 32.6478,
+      "y_psnr": 34.7116,
+      "y_ssim": 0.89728,
+      "lpips_vgg": 0.31607,
+      "lpips_alex": 0.19262,
+      "dists": 0.18334,
+      "edge_mae": 0.041705,
+      "flat_grad_mae": 0.005733,
+      "chroma_mae": 0.013399,
+      "n_samples": 24,
+      "grain_ratio": 0.7658,
+      "clean_flat_noise": 0.002367,
+      "block_boundary_err": 0.008331,
+      "multi_block_err": 0.008331
+    },
+    "v21_soup50": {
+      "rgb_psnr": 32.7484,
+      "y_psnr": 34.8291,
+      "y_ssim": 0.89836,
+      "lpips_vgg": 0.31388,
+      "lpips_alex": 0.1905,
+      "dists": 0.18056,
+      "edge_mae": 0.041447,
+      "flat_grad_mae": 0.005672,
+      "chroma_mae": 0.013298,
+      "n_samples": 24,
+      "grain_ratio": 0.7556,
+      "clean_flat_noise": 0.002157,
+      "block_boundary_err": 0.008246,
+      "multi_block_err": 0.008246
+    }
+  },
+  "dark_crf28": {
+    "v20_prod": {
+      "rgb_psnr": 31.7147,
+      "y_psnr": 32.9339,
+      "y_ssim": 0.84641,
+      "lpips_vgg": 0.3877,
+      "lpips_alex": 0.30927,
+      "dists": 0.24956,
+      "edge_mae": 0.046072,
+      "flat_grad_mae": 0.004776,
+      "chroma_mae": 0.010813,
+      "n_samples": 8,
+      "grain_ratio": 0.6331,
+      "clean_flat_noise": 0.002252,
+      "block_boundary_err": 0.007784,
+      "multi_block_err": 0.007784
+    },
+    "v21_soup50": {
+      "rgb_psnr": 31.7123,
+      "y_psnr": 32.9227,
+      "y_ssim": 0.84685,
+      "lpips_vgg": 0.38354,
+      "lpips_alex": 0.30887,
+      "dists": 0.24769,
+      "edge_mae": 0.046315,
+      "flat_grad_mae": 0.004674,
+      "chroma_mae": 0.010787,
+      "n_samples": 8,
+      "grain_ratio": 0.6206,
+      "clean_flat_noise": 0.001965,
+      "block_boundary_err": 0.007744,
+      "multi_block_err": 0.007744
+    }
+  },
+  "temporal": {
+    "v20_prod": {
+      "static_temporal_mae": 0.006881,
+      "n_seqs": 10
+    },
+    "v21_soup50": {
+      "static_temporal_mae": 0.006915,
+      "n_seqs": 10
+    }
+  }
+}

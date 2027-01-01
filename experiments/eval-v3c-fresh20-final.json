@@ -1,0 +1,104 @@
+{
+  "2x": {
+    "v20_prod": {
+      "rgb_psnr": 37.5396,
+      "y_psnr": 38.8724,
+      "y_ssim": 0.95753,
+      "lpips_vgg": 0.22015,
+      "lpips_alex": 0.10603,
+      "dists": 0.11904,
+      "edge_mae": 0.032879,
+      "flat_grad_mae": 0.0034,
+      "chroma_mae": 0.006519,
+      "n_samples": 20,
+      "grain_ratio": 0.9017,
+      "clean_flat_noise": 0.00242,
+      "block_boundary_err": 0.005106,
+      "multi_block_err": 0.005106
+    },
+    "v21_winner": {
+      "rgb_psnr": 37.691,
+      "y_psnr": 39.1043,
+      "y_ssim": 0.95842,
+      "lpips_vgg": 0.21125,
+      "lpips_alex": 0.10199,
+      "dists": 0.11195,
+      "edge_mae": 0.032833,
+      "flat_grad_mae": 0.003297,
+      "chroma_mae": 0.006415,
+      "n_samples": 20,
+      "grain_ratio": 0.8863,
+      "clean_flat_noise": 0.002304,
+      "block_boundary_err": 0.005039,
+      "multi_block_err": 0.005039
+    }
+  },
+  "3x": {
+    "v20_prod": {
+      "rgb_psnr": 35.4711,
+      "y_psnr": 36.5355,
+      "y_ssim": 0.93433,
+      "lpips_vgg": 0.28269,
+      "lpips_alex": 0.15367,
+      "dists": 0.15372,
+      "edge_mae": 0.041407,
+      "flat_grad_mae": 0.003769,
+      "chroma_mae": 0.007815,
+      "n_samples": 20,
+      "grain_ratio": 0.8975,
+      "clean_flat_noise": 0.002878,
+      "block_boundary_err": 0.005807,
+      "multi_block_err": 0.005807
+    },
+    "v21_winner": {
+      "rgb_psnr": 35.6222,
+      "y_psnr": 36.7397,
+      "y_ssim": 0.9355,
+      "lpips_vgg": 0.26746,
+      "lpips_alex": 0.14858,
+      "dists": 0.14444,
+      "edge_mae": 0.041619,
+      "flat_grad_mae": 0.003633,
+      "chroma_mae": 0.007596,
+      "n_samples": 20,
+      "grain_ratio": 0.8872,
+      "clean_flat_noise": 0.002709,
+      "block_boundary_err": 0.005674,
+      "multi_block_err": 0.005674
+    }
+  },
+  "4x": {
+    "v20_prod": {
+      "rgb_psnr": 34.0712,
+      "y_psnr": 35.0736,
+      "y_ssim": 0.91539,
+      "lpips_vgg": 0.30861,
+      "lpips_alex": 0.19668,
+      "dists": 0.17146,
+      "edge_mae": 0.048357,
+      "flat_grad_mae": 0.003773,
+      "chroma_mae": 0.008746,
+      "n_samples": 20,
+      "grain_ratio": 0.8362,
+      "clean_flat_noise": 0.002911,
+      "block_boundary_err": 0.006258,
+      "multi_block_err": 0.006258
+    },
+    "v21_winner": {
+      "rgb_psnr": 34.1145,
+      "y_psnr": 35.1181,
+      "y_ssim": 0.91565,
+      "lpips_vgg": 0.3035,
+      "lpips_alex": 0.19409,
+      "dists": 0.16786,
+      "edge_mae": 0.04838,
+      "flat_grad_mae": 0.003758,
+      "chroma_mae": 0.008668,
+      "n_samples": 20,
+      "grain_ratio": 0.8336,
+      "clean_flat_noise": 0.00288,
+      "block_boundary_err": 0.006262,
+      "multi_block_err": 0.006262
+    }
+  }
+}
