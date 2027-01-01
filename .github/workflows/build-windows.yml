@@ -95,7 +95,9 @@ jobs:
               }
             }
           }
-          dist/anires-windows-x64/anires.exe --help
+          dumpbin /dependents dist/anires-windows-x64/anires.exe
+          cuobjdump --list-elf dist/anires-windows-x64/anires.exe | Select-Object -First 30
+          Get-ChildItem dist/anires-windows-x64
           Compress-Archive -Path dist/anires-windows-x64/* -DestinationPath dist/anires-windows-x64-cuda12.9.zip -Force
 
       - name: Upload portable Windows artifact
