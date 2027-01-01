@@ -20,11 +20,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install CUDA Toolkit 12.9.1 (Pascal SM61 through Blackwell SM120)
-        uses: Jimver/cuda-toolkit@v0.2.23
-        with:
-          cuda: "12.9.1"
-          sub-packages: '["nvcc", "cudart", "cccl", "cuobjdump"]'
+      - name: Install CUDA Toolkit 12.9.1 (NVIDIA official redist zips)
+        shell: pwsh
+        run: |
+          $base = "https://developer.download.nvidia.com/compute/cuda/redist"
+          $pkgs = @(
+            "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.9.86-archive.zip",
+            "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.9.79-archive.zip",
+            "cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.9.27-archive.zip",
+            "cuda_cuobjdump/windows-x86_64/cuda_cuobjdump-windows-x86_64-12.9.82-archive.zip"
+          )
+          $cudaRoot = Join-Path $env:RUNNER_TEMP "cuda-12.9.1"
+          New-Item -ItemType Directory -Force -Path $cudaRoot | Out-Null
+          $extRoot = Join-Path $env:RUNNER_TEMP "cuda-ext"
+          New-Item -ItemType Directory -Force -Path $extRoot | Out-Null
+          foreach ($rel in $pkgs) {
+            $name = Split-Path $rel -Leaf
+            $zip = Join-Path $extRoot $name
+            Write-Host "Downloading $name..."
+            curl.exe -fsSL "$base/$rel" -o $zip
+            $dest = Join-Path $extRoot ($name -replace '\.zip$', '')
+            Expand-Archive -Path $zip -DestinationPath $dest -Force
+            $inner = Get-ChildItem $dest -Directory | Select-Object -First 1
+            Copy-Item -Path (Join-Path $inner.FullName '*') -Destination $cudaRoot -Recurse -Force
+          }
+          "CUDA_PATH=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDAToolkit_ROOT=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$cudaRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$cudaRoot\bin\nvcc.exe" --version
 
       - name: Setup MSVC x64 developer environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -61,7 +84,7 @@ jobs:
           Copy-Item "$env:FFMPEG_ROOT/bin/avutil-*.dll" dist/anires-windows-x64/
           Copy-Item "$env:FFMPEG_ROOT/bin/swscale-*.dll" dist/anires-windows-x64/
           Copy-Item "$env:FFMPEG_ROOT/bin/swresample-*.dll" dist/anires-windows-x64/
-          $cudart = Get-ChildItem "$env:CUDA_PATH/bin" -Filter "cudart64_12*.dll" | Select-Object -First 1
+          $cudart = Get-ChildItem "$env:CUDA_PATH\bin" -Recurse -Filter "cudart64_12*.dll" | Select-Object -First 1
           if ($cudart) { Copy-Item $cudart.FullName dist/anires-windows-x64/ }
           if ($env:VCToolsRedistDir) {
             $crt = Get-ChildItem "$env:VCToolsRedistDir/x64" -Directory -Filter "Microsoft.VC*.CRT" | Select-Object -First 1
