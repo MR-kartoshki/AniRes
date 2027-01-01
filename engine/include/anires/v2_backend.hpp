@@ -19,11 +19,20 @@ struct V2BlockWeights {
     const __half* b1 = nullptr;  // [C]
     const __half* wg = nullptr;  // [C, C] (I, O) or nullptr
     const __half* bg = nullptr;  // [C] or nullptr
+
+    int32_t* w0_i8 = nullptr;    // [9, E, C/4] packed 4x int8_t
+    float* w0_i8_sc = nullptr;   // [E]
+    int32_t* w1_i8 = nullptr;    // [9, C, E/4] packed 4x int8_t
+    float* w1_i8_sc = nullptr;   // [C]
 };
 
 class NativeAniResV2Backend final : public ModelBackend {
 public:
-    explicit NativeAniResV2Backend(const std::string& model_path);
+    explicit NativeAniResV2Backend(
+        const std::string& model_path,
+        KernelVariant kernel_override = KernelVariant::Auto,
+        Precision precision = Precision::FP16
+    );
     ~NativeAniResV2Backend() override;
 
     const char* name() const override { return backend_name_.c_str(); }
@@ -31,6 +40,8 @@ public:
     size_t workspace_bytes() const override { return workspace_bytes_; }
     const AsrModel& model() const { return model_; }
     const GpuInfo& gpu_info() const { return gpu_info_; }
+    KernelVariant active_kernel() const { return active_kernel_; }
+    Precision active_precision() const { return precision_; }
 
     void infer_rgb_fp16(
         const __half* in_nchw,
@@ -48,12 +59,16 @@ public:
 
 private:
     void ensure_workspace(int cw, int ch, int out_c_pad);
+    void allocate_int8_weights();
 
     AsrModel model_;
     GpuInfo gpu_info_;
+    Precision precision_ = Precision::FP16;
+    KernelVariant active_kernel_ = KernelVariant::Auto;
     std::string backend_name_;
 
     void* d_weights_ = nullptr;
+    void* d_int8_weights_ = nullptr;
     const __half* w_stem_ = nullptr;  // [9, 16, C] (12..15 zero padded)
     const __half* b_stem_ = nullptr;  // [C]
     std::vector<V2BlockWeights> blocks_;

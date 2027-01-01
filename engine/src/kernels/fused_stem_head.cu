@@ -3,7 +3,9 @@
 #include <cuda_fp16.h>
 #include <mma.h>
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
 using namespace nvcuda;
+#endif
 
 namespace anires {
 
@@ -256,6 +258,7 @@ __global__ void __launch_bounds__(128, 3) head_wmma_v5_kernel(
     const __half* __restrict__ b_near,     // [O]
     int tile_w, int tile_h
 ) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     constexpr int O = 3 * S * S;              // 12, 27, 48
     constexpr int O_PAD = ((O + 15) / 16) * 16;  // 16, 32, 48
     constexpr int NT = O_PAD / 16;            // 1, 2, 3
@@ -481,6 +484,7 @@ __global__ void __launch_bounds__(128, 3) head_wmma_v5_kernel(
             }
         }
     }
+#endif
 }
 
 inline void ensure_head_attrs() {
@@ -524,13 +528,203 @@ void launch_rgb_fp16_stem_nhwc(
     );
 }
 
+// SIMT FP16-storage / FP32-accumulation fused head (Pascal SM61 & GTX 16 SM75).
+template <int SCALE, bool TO_SURFACE>
+__global__ void head_simt_fp32_kernel(
+    const __half* __restrict__ feat_nhwc,
+    int feat_w, int feat_h,
+    int feat_ox, int feat_oy,
+    const uint8_t* __restrict__ in_y, int in_y_pitch,
+    const uint8_t* __restrict__ in_uv, int in_uv_pitch,
+    const __half* __restrict__ in_nchw,
+    int frame_w, int frame_h,
+    bool in_bt709, bool in_full_range, bool in_p010,
+    int frame_ox, int frame_oy,
+    uint8_t* __restrict__ out_y, int out_y_pitch,
+    uint8_t* __restrict__ out_uv, int out_uv_pitch,
+    bool out_bt709, bool out_full_range, bool out_p010,
+    __half* __restrict__ out_nchw,
+    const __half* __restrict__ w_res_kio,
+    const __half* __restrict__ b_res,
+    const __half* __restrict__ w_near,
+    const __half* __restrict__ b_near,
+    int tile_w, int tile_h
+) {
+    constexpr int OUT_C = 3 * SCALE * SCALE;
+    constexpr int S2 = SCALE * SCALE;
+    const int lx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx >= tile_w || ly >= tile_h) return;
+
+    const int fy = feat_oy + ly;
+    const int fx = feat_ox + lx;
+    const int gx = frame_ox + lx;
+    const int gy = frame_oy + ly;
+
+    float res_v[OUT_C];
+    for (int oc = 0; oc < OUT_C; ++oc) {
+        float acc = __half2float(__ldg(&b_res[oc]));
+        for (int ky = 0; ky < 3; ++ky) {
+            int sy = fy + ky - 1;
+            if (sy < 0 || sy >= feat_h) continue;
+            for (int kx = 0; kx < 3; ++kx) {
+                int sx = fx + kx - 1;
+                if (sx < 0 || sx >= feat_w) continue;
+                const __half* fptr = feat_nhwc + (static_cast<size_t>(sy) * feat_w + sx) * 32;
+                const __half* wk = w_res_kio + (ky * 3 + kx) * 32 * OUT_C + oc;
+                #pragma unroll
+                for (int ic = 0; ic < 32; ++ic) {
+                    acc = fmaf(__half2float(__ldg(&fptr[ic])), __half2float(__ldg(&wk[ic * OUT_C])), acc);
+                }
+            }
+        }
+        res_v[oc] = acc;
+    }
+
+    float rgb_s[3][3][3];
+    for (int ky = 0; ky < 3; ++ky) {
+        int sy = gy + ky - 1;
+        for (int kx = 0; kx < 3; ++kx) {
+            int sx = gx + kx - 1;
+            if (sx < 0 || sx >= frame_w || sy < 0 || sy >= frame_h) {
+                rgb_s[0][ky][kx] = 0.0f;
+                rgb_s[1][ky][kx] = 0.0f;
+                rgb_s[2][ky][kx] = 0.0f;
+            } else if constexpr (TO_SURFACE) {
+                float r, g, b;
+                sample_surface_rgb(in_y, in_y_pitch, in_uv, in_uv_pitch,
+                                   sx, sy, in_bt709, in_full_range, in_p010, r, g, b);
+                rgb_s[0][ky][kx] = r;
+                rgb_s[1][ky][kx] = g;
+                rgb_s[2][ky][kx] = b;
+            } else {
+                size_t plane = static_cast<size_t>(frame_h) * frame_w;
+                size_t idx = static_cast<size_t>(sy) * frame_w + sx;
+                rgb_s[0][ky][kx] = __half2float(__ldg(&in_nchw[idx]));
+                rgb_s[1][ky][kx] = __half2float(__ldg(&in_nchw[plane + idx]));
+                rgb_s[2][ky][kx] = __half2float(__ldg(&in_nchw[2 * plane + idx]));
+            }
+        }
+    }
+
+    const int oh = frame_h * SCALE;
+    const int ow = frame_w * SCALE;
+    const size_t o_plane = static_cast<size_t>(oh) * ow;
+    float out_r[S2], out_g[S2], out_b[S2];
+    for (int py = 0; py < SCALE; ++py) {
+        for (int px = 0; px < SCALE; ++px) {
+            int p_i = py * SCALE + px;
+            float rgb[3];
+            for (int c = 0; c < 3; ++c) {
+                int oc = c * S2 + p_i;
+                float nv = __half2float(__ldg(&b_near[oc]));
+                const __half* wn = w_near + oc * 9;
+                #pragma unroll
+                for (int ky = 0; ky < 3; ++ky) {
+                    #pragma unroll
+                    for (int kx = 0; kx < 3; ++kx) {
+                        nv = fmaf(rgb_s[c][ky][kx], __half2float(__ldg(&wn[ky * 3 + kx])), nv);
+                    }
+                }
+                rgb[c] = fminf(fmaxf(res_v[oc] + nv, 0.0f), 1.0f);
+            }
+            out_r[p_i] = rgb[0];
+            out_g[p_i] = rgb[1];
+            out_b[p_i] = rgb[2];
+            if constexpr (!TO_SURFACE) {
+                size_t oi = static_cast<size_t>(gy * SCALE + py) * ow + (gx * SCALE + px);
+                out_nchw[oi] = __float2half(rgb[0]);
+                out_nchw[o_plane + oi] = __float2half(rgb[1]);
+                out_nchw[2 * o_plane + oi] = __float2half(rgb[2]);
+            }
+        }
+    }
+    if constexpr (TO_SURFACE) {
+        if constexpr (SCALE == 2) {
+            write_surface_yuv(out_y, out_y_pitch, out_uv, out_uv_pitch,
+                              gx * 2, gy * 2, out_r, out_g, out_b,
+                              out_bt709, out_full_range, out_p010);
+        } else {
+            // For 3x/4x write pixel-wise luma + 2x2 subsampled chroma
+            for (int py = 0; py < SCALE; ++py) {
+                for (int px = 0; px < SCALE; ++px) {
+                    int oy = gy * SCALE + py;
+                    int ox = gx * SCALE + px;
+                    int pi = py * SCALE + px;
+                    float yf = out_bt709 ? (0.2126f * out_r[pi] + 0.7152f * out_g[pi] + 0.0722f * out_b[pi])
+                                         : (0.2990f * out_r[pi] + 0.5870f * out_g[pi] + 0.1140f * out_b[pi]);
+                    if (out_p010) {
+                        float y10 = out_full_range ? (yf * 1023.0f) : (yf * 876.0f + 64.0f);
+                        reinterpret_cast<uint16_t*>(out_y + static_cast<size_t>(oy) * out_y_pitch)[ox] =
+                            static_cast<uint16_t>(min(max(__float2int_rn(y10), 0), 1023)) << 6;
+                    } else {
+                        float y8 = out_full_range ? (yf * 255.0f) : (yf * 219.0f + 16.0f);
+                        out_y[static_cast<size_t>(oy) * out_y_pitch + ox] =
+                            static_cast<uint8_t>(min(max(__float2int_rn(y8), 0), 255));
+                    }
+                    if ((ox & 1) == 0 && (oy & 1) == 0) {
+                        float cb = out_bt709 ? (-0.114572f * out_r[pi] - 0.385428f * out_g[pi] + 0.5f * out_b[pi])
+                                             : (-0.168736f * out_r[pi] - 0.331264f * out_g[pi] + 0.5f * out_b[pi]);
+                        float cr = out_bt709 ? (0.5f * out_r[pi] - 0.454153f * out_g[pi] - 0.045847f * out_b[pi])
+                                             : (0.5f * out_r[pi] - 0.418688f * out_g[pi] - 0.081312f * out_b[pi]);
+                        if (out_p010) {
+                            float sc = out_full_range ? 1023.0f : 896.0f;
+                            uint16_t u10 = static_cast<uint16_t>(min(max(__float2int_rn(cb * sc + 512.0f), 0), 1023)) << 6;
+                            uint16_t v10 = static_cast<uint16_t>(min(max(__float2int_rn(cr * sc + 512.0f), 0), 1023)) << 6;
+                            uint16_t* uvr = reinterpret_cast<uint16_t*>(out_uv + static_cast<size_t>(oy >> 1) * out_uv_pitch);
+                            uvr[ox] = u10;
+                            uvr[ox + 1] = v10;
+                        } else {
+                            float sc = out_full_range ? 255.0f : 224.0f;
+                            uint8_t* uvr = out_uv + static_cast<size_t>(oy >> 1) * out_uv_pitch + ox;
+                            uvr[0] = static_cast<uint8_t>(min(max(__float2int_rn(cb * sc + 128.0f), 0), 255));
+                            uvr[1] = static_cast<uint8_t>(min(max(__float2int_rn(cr * sc + 128.0f), 0), 255));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 void launch_head_to_surface(
     const __half* feat_nhwc, int feat_w, int feat_h, int feat_ox, int feat_oy,
     const FrameDesc& in, int frame_ox, int frame_oy, const OutputFrameDesc& out,
     const __half* w_res_kio, const __half* b_res,
     const __half* w_near, const __half* b_near,
-    int scale, int tile_w, int tile_h, cudaStream_t stream
+    int scale, int tile_w, int tile_h, cudaStream_t stream,
+    bool use_simt
 ) {
+    if (use_simt) {
+        dim3 sb(16, 8);
+        dim3 sg((tile_w + 15) / 16, (tile_h + 7) / 8);
+        if (scale == 2) {
+            head_simt_fp32_kernel<2, true><<<sg, sb, 0, stream>>>(
+                feat_nhwc, feat_w, feat_h, feat_ox, feat_oy,
+                in.y, in.y_pitch, in.uv, in.uv_pitch, nullptr,
+                in.width, in.height, in.bt709, in.full_range, in.is_p010,
+                frame_ox, frame_oy, out.y, out.y_pitch, out.uv, out.uv_pitch,
+                out.bt709, out.full_range, out.is_p010, nullptr,
+                w_res_kio, b_res, w_near, b_near, tile_w, tile_h);
+        } else if (scale == 3) {
+            head_simt_fp32_kernel<3, true><<<sg, sb, 0, stream>>>(
+                feat_nhwc, feat_w, feat_h, feat_ox, feat_oy,
+                in.y, in.y_pitch, in.uv, in.uv_pitch, nullptr,
+                in.width, in.height, in.bt709, in.full_range, in.is_p010,
+                frame_ox, frame_oy, out.y, out.y_pitch, out.uv, out.uv_pitch,
+                out.bt709, out.full_range, out.is_p010, nullptr,
+                w_res_kio, b_res, w_near, b_near, tile_w, tile_h);
+        } else {
+            head_simt_fp32_kernel<4, true><<<sg, sb, 0, stream>>>(
+                feat_nhwc, feat_w, feat_h, feat_ox, feat_oy,
+                in.y, in.y_pitch, in.uv, in.uv_pitch, nullptr,
+                in.width, in.height, in.bt709, in.full_range, in.is_p010,
+                frame_ox, frame_oy, out.y, out.y_pitch, out.uv, out.uv_pitch,
+                out.bt709, out.full_range, out.is_p010, nullptr,
+                w_res_kio, b_res, w_near, b_near, tile_w, tile_h);
+        }
+        return;
+    }
     ensure_head_attrs();
     dim3 block(128, 1);
     dim3 grid((tile_w + 15) / 16, (tile_h + 3) / 4);
@@ -567,8 +761,39 @@ void launch_head_to_rgb_fp16(
     __half* out_nchw,
     const __half* w_res_kio, const __half* b_res,
     const __half* w_near, const __half* b_near,
-    int scale, int tile_w, int tile_h, cudaStream_t stream
+    int scale, int tile_w, int tile_h, cudaStream_t stream,
+    bool use_simt
 ) {
+    if (use_simt) {
+        dim3 sb(16, 8);
+        dim3 sg((tile_w + 15) / 16, (tile_h + 7) / 8);
+        if (scale == 2) {
+            head_simt_fp32_kernel<2, false><<<sg, sb, 0, stream>>>(
+                feat_nhwc, feat_w, feat_h, feat_ox, feat_oy,
+                nullptr, 0, nullptr, 0, in_nchw,
+                frame_w, frame_h, false, false, false,
+                frame_ox, frame_oy, nullptr, 0, nullptr, 0,
+                false, false, false, out_nchw,
+                w_res_kio, b_res, w_near, b_near, tile_w, tile_h);
+        } else if (scale == 3) {
+            head_simt_fp32_kernel<3, false><<<sg, sb, 0, stream>>>(
+                feat_nhwc, feat_w, feat_h, feat_ox, feat_oy,
+                nullptr, 0, nullptr, 0, in_nchw,
+                frame_w, frame_h, false, false, false,
+                frame_ox, frame_oy, nullptr, 0, nullptr, 0,
+                false, false, false, out_nchw,
+                w_res_kio, b_res, w_near, b_near, tile_w, tile_h);
+        } else {
+            head_simt_fp32_kernel<4, false><<<sg, sb, 0, stream>>>(
+                feat_nhwc, feat_w, feat_h, feat_ox, feat_oy,
+                nullptr, 0, nullptr, 0, in_nchw,
+                frame_w, frame_h, false, false, false,
+                frame_ox, frame_oy, nullptr, 0, nullptr, 0,
+                false, false, false, out_nchw,
+                w_res_kio, b_res, w_near, b_near, tile_w, tile_h);
+        }
+        return;
+    }
     ensure_head_attrs();
     dim3 block(128, 1);
     dim3 grid((tile_w + 15) / 16, (tile_h + 3) / 4);

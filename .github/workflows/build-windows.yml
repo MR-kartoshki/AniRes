@@ -1,0 +1,83 @@
+name: Engine Windows CUDA Build
+
+on:
+  push:
+    branches: [v2, v2.1]
+    paths:
+      - "engine/**"
+      - ".github/workflows/build-windows.yml"
+  pull_request:
+    branches: [v2, v2.1]
+    paths:
+      - "engine/**"
+      - ".github/workflows/build-windows.yml"
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CUDA Toolkit 12.9.1 (Pascal SM61 through Blackwell SM120)
+        uses: Jimver/cuda-toolkit@v0.2.23
+        with:
+          cuda: "12.9.1"
+          sub-packages: '["nvcc", "cudart", "cccl", "cuobjdump"]'
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Download BtbN FFmpeg 8.1 shared dev libs
+        shell: pwsh
+        run: |
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip"
+          Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip
+          Expand-Archive -Path ffmpeg.zip -DestinationPath ffmpeg_ext -Force
+          $root = (Get-ChildItem ffmpeg_ext -Directory | Select-Object -First 1).FullName
+          echo "FFMPEG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Configure and build Release (MSVC + Ninja + CUDA 12.9)
+        shell: pwsh
+        run: |
+          cmake -S engine -B engine/build-win `
+            -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DANIRES_PORTABLE_CPU=ON `
+            -DCMAKE_CUDA_ARCHITECTURES="61;75;80;86;89;100;120"
+          cmake --build engine/build-win --parallel 4 --target anires test_anires_engine
+
+      - name: Package portable Windows archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/anires-windows-x64 | Out-Null
+          Copy-Item engine/build-win/anires.exe dist/anires-windows-x64/
+          Copy-Item engine/build-win/test_anires_engine.exe dist/anires-windows-x64/
+          Copy-Item "$env:FFMPEG_ROOT/bin/avformat-*.dll" dist/anires-windows-x64/
+          Copy-Item "$env:FFMPEG_ROOT/bin/avcodec-*.dll" dist/anires-windows-x64/
+          Copy-Item "$env:FFMPEG_ROOT/bin/avutil-*.dll" dist/anires-windows-x64/
+          Copy-Item "$env:FFMPEG_ROOT/bin/swscale-*.dll" dist/anires-windows-x64/
+          Copy-Item "$env:FFMPEG_ROOT/bin/swresample-*.dll" dist/anires-windows-x64/
+          $cudart = Get-ChildItem "$env:CUDA_PATH/bin" -Filter "cudart64_12*.dll" | Select-Object -First 1
+          if ($cudart) { Copy-Item $cudart.FullName dist/anires-windows-x64/ }
+          if ($env:VCToolsRedistDir) {
+            $crt = Get-ChildItem "$env:VCToolsRedistDir/x64" -Directory -Filter "Microsoft.VC*.CRT" | Select-Object -First 1
+            if ($crt) {
+              foreach ($dll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
+                $p = Join-Path $crt.FullName $dll
+                if (Test-Path $p) { Copy-Item $p dist/anires-windows-x64/ }
+              }
+            }
+          }
+          dist/anires-windows-x64/anires.exe --help
+          Compress-Archive -Path dist/anires-windows-x64/* -DestinationPath dist/anires-windows-x64-cuda12.9.zip -Force
+
+      - name: Upload portable Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: anires-windows-x64-cuda12.9
+          path: dist/anires-windows-x64-cuda12.9.zip
+          retention-days: 30

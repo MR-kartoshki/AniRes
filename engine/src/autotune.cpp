@@ -100,6 +100,14 @@ std::string default_autotune_cache_path() {
     if (const char* home = std::getenv("HOME")) {
         if (*home != '\0') return std::string(home) + "/.cache/anires/autotune-v1.json";
     }
+#ifdef _WIN32
+    if (const char* local_app = std::getenv("LOCALAPPDATA")) {
+        if (*local_app != '\0') return std::string(local_app) + "\\anires\\autotune-v1.json";
+    }
+    if (const char* profile = std::getenv("USERPROFILE")) {
+        if (*profile != '\0') return std::string(profile) + "\\.cache\\anires\\autotune-v1.json";
+    }
+#endif
     return "./anires-autotune-v1.json";
 }
 
@@ -225,7 +233,15 @@ TuneConfig run_autotune(
     cudaStreamCreate(&stream);
 
     std::vector<KernelVariant> kernels;
-    if (precision == Precision::FP8) {
+    if (precision == Precision::INT8) {
+        if (!gpu.has_dp4a) {
+            cudaStreamDestroy(stream);
+            cudaFree(d_in);
+            cudaFree(d_out);
+            throw std::runtime_error("INT8 DP4A autotune requires Pascal sm_61+ (cc >= 6.1)");
+        }
+        kernels = {KernelVariant::Dp4aInt8};
+    } else if (precision == Precision::FP8) {
         if (!gpu.has_fp8_qmma) {
             cudaStreamDestroy(stream);
             cudaFree(d_in);
@@ -233,6 +249,8 @@ TuneConfig run_autotune(
             throw std::runtime_error("FP8 autotune requires Ada (sm_89) or Consumer Blackwell (sm_120+)");
         }
         kernels = {KernelVariant::Fp8Qmma};
+    } else if (!gpu.has_tensor_cores) {
+        kernels.push_back(KernelVariant::SimtFp32);
     } else {
         kernels.push_back(KernelVariant::TuringLowSmem);
         kernels.push_back(KernelVariant::WmmaV5);

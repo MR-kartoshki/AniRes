@@ -351,7 +351,8 @@ PipelineStats run_video_pipeline(ModelBackend& backend, const PipelineOptions& o
         enc_ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     }
 
-    const int bframes = (opts.bframes >= 0) ? opts.bframes : (opts.realtime ? 0 : 3);
+    const int default_bf = (opts.realtime || !gpu.has_nvenc_hevc_bframes) ? 0 : 3;
+    const int bframes = (opts.bframes >= 0) ? opts.bframes : default_bf;
     AVDictionary* enc_opts = nullptr;
     if (opts.realtime) {
         av_dict_set(&enc_opts, "preset", "p4", 0);
@@ -369,7 +370,24 @@ PipelineStats run_video_pipeline(ModelBackend& backend, const PipelineOptions& o
     }
     if ((err = avcodec_open2(enc_ctx, enc_codec, &enc_opts)) < 0) {
         av_dict_free(&enc_opts);
-        throw std::runtime_error("encoder open failed: " + av_err(err));
+        if (bframes > 0) {
+            std::fprintf(stderr,
+                "[anires] NVENC open failed with bf=%d (%s); retrying with bf=0 for Pascal/TU117 compatibility.\n",
+                bframes, av_err(err).c_str());
+            AVDictionary* fb_opts = nullptr;
+            av_dict_set(&fb_opts, "preset", opts.realtime ? "p4" : opts.preset.c_str(), 0);
+            av_dict_set(&fb_opts, "rc", "vbr", 0);
+            av_dict_set(&fb_opts, "cq", std::to_string(opts.cq).c_str(), 0);
+            av_dict_set(&fb_opts, "bf", "0", 0);
+            err = avcodec_open2(enc_ctx, enc_codec, &fb_opts);
+            av_dict_free(&fb_opts);
+        }
+        if (err < 0) {
+            throw std::runtime_error(
+                "encoder open failed: " + av_err(err) +
+                " (on NVENC-less GPUs, pass --codec libx265 or --codec libx264)"
+            );
+        }
     }
     av_dict_free(&enc_opts);
 

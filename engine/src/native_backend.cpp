@@ -42,6 +42,8 @@ NativeAniResBackend::NativeAniResBackend(
       mega_block_(mega_block) {
     if (active_kernel_ == KernelVariant::Fp8Qmma) {
         precision_ = Precision::FP8;
+    } else if (active_kernel_ == KernelVariant::Dp4aInt8) {
+        precision_ = Precision::INT8;
     }
 
     std::ostringstream nm;
@@ -49,6 +51,7 @@ NativeAniResBackend::NativeAniResBackend(
        << "-" << gpu_info_.arch_name
        << "-" << kernel_variant_name(active_kernel_);
     if (precision_ == Precision::FP8) nm << "-fp8";
+    else if (precision_ == Precision::INT8) nm << "-int8";
     backend_name_ = nm.str();
 
     ck(cudaMalloc(&d_weights_, model_.payload.size()), "cudaMalloc weights");
@@ -111,7 +114,42 @@ NativeAniResBackend::NativeAniResBackend(
             throw std::runtime_error("FP8 QMMA currently requires channel width C=32");
         }
         allocate_fp8_weights();
+    } else if (precision_ == Precision::INT8) {
+        if (c != 32) {
+            throw std::runtime_error("DP4A INT8 ASR1 currently requires channel width C=32");
+        }
+        allocate_int8_weights();
     }
+}
+
+void NativeAniResBackend::allocate_int8_weights() {
+    const size_t c = model_.width();
+    const size_t per_conv_i32 = 9 * c * (c / 4);
+    const size_t align = 256;
+    const size_t q_bytes = ((blocks_.size() * 3 * per_conv_i32 * sizeof(int32_t) + align - 1) / align) * align;
+    const size_t sc_bytes = blocks_.size() * 3 * c * sizeof(float);
+
+    ck(cudaMalloc(&d_int8_weights_, q_bytes + sc_bytes), "cudaMalloc int8 weights");
+    int32_t* qp = static_cast<int32_t*>(d_int8_weights_);
+    float* sp = reinterpret_cast<float*>(static_cast<uint8_t*>(d_int8_weights_) + q_bytes);
+
+    cudaStream_t init_stream = nullptr;
+    ck(cudaStreamCreate(&init_stream), "cudaStreamCreate int8 init");
+    for (auto& b : blocks_) {
+        b.w0_i8 = qp; qp += per_conv_i32;
+        b.w0_i8_sc = sp; sp += c;
+        launch_quantize_weights_int8(b.w0, b.w0_i8, b.w0_i8_sc, 9, static_cast<int>(c), static_cast<int>(c), init_stream);
+
+        b.w1_i8 = qp; qp += per_conv_i32;
+        b.w1_i8_sc = sp; sp += c;
+        launch_quantize_weights_int8(b.w1, b.w1_i8, b.w1_i8_sc, 9, static_cast<int>(c), static_cast<int>(c), init_stream);
+
+        b.w2_i8 = qp; qp += per_conv_i32;
+        b.w2_i8_sc = sp; sp += c;
+        launch_quantize_weights_int8(b.w2, b.w2_i8, b.w2_i8_sc, 9, static_cast<int>(c), static_cast<int>(c), init_stream);
+    }
+    ck(cudaStreamSynchronize(init_stream), "int8 weight quantization sync");
+    cudaStreamDestroy(init_stream);
 }
 
 void NativeAniResBackend::allocate_fp8_weights() {
@@ -163,6 +201,7 @@ NativeAniResBackend::~NativeAniResBackend() {
     if (d_buf_a_) cudaFree(d_buf_a_);
     if (d_buf_b_) cudaFree(d_buf_b_);
     if (d_fp8_weights_) cudaFree(d_fp8_weights_);
+    if (d_int8_weights_) cudaFree(d_int8_weights_);
     if (d_weights_) cudaFree(d_weights_);
 }
 
@@ -294,21 +333,24 @@ void NativeAniResBackend::infer_rgb_fp16(
                     } else {
                         launch_conv3x3_c32_relu(cur, b.w0, b.b0, d_buf_a_, fw, fh, s,
                                                 active_kernel_, active_swizzle_log2_,
-                                                b.w0_fp8, b.w0_sc);
+                                                b.w0_fp8, b.w0_sc, b.w0_i8, b.w0_i8_sc);
                         launch_conv3x3_c32_relu(d_buf_a_, b.w1, b.b1, d_buf_b_, fw, fh, s,
                                                 active_kernel_, active_swizzle_log2_,
-                                                b.w1_fp8, b.w1_sc);
+                                                b.w1_fp8, b.w1_sc, b.w1_i8, b.w1_i8_sc);
                         launch_conv3x3_c32_res_gate(cur, d_buf_b_, b.w2, b.b2,
                                                     b.wg, b.bg, gk, cur, fw, fh, s,
                                                     active_kernel_, active_swizzle_log2_,
-                                                    b.w2_fp8, b.w2_sc, b.wg_fp8, b.wg_sc);
+                                                    b.w2_fp8, b.w2_sc, b.wg_fp8, b.wg_sc,
+                                                    b.w2_i8, b.w2_i8_sc);
                     }
                 }
                 launch_head_to_rgb_fp16(cur, fw, fh, feat_ox, feat_oy,
                                         in_nchw, width, height, tx, ty, out_nchw,
                                         d_head_res_w_, d_head_res_b_,
                                         d_head_near_w_, d_head_near_b_,
-                                        sc, tw, th, s);
+                                        sc, tw, th, s,
+                                        active_kernel_ == KernelVariant::SimtFp32 ||
+                                        (active_kernel_ == KernelVariant::Dp4aInt8 && !gpu_info_.has_tensor_cores));
             }
         }
     };
@@ -370,21 +412,24 @@ void NativeAniResBackend::infer_surface(
                 } else {
                     launch_conv3x3_c32_relu(cur, b.w0, b.b0, d_buf_a_, fw, fh, stream,
                                             active_kernel_, active_swizzle_log2_,
-                                            b.w0_fp8, b.w0_sc);
+                                            b.w0_fp8, b.w0_sc, b.w0_i8, b.w0_i8_sc);
                     launch_conv3x3_c32_relu(d_buf_a_, b.w1, b.b1, d_buf_b_, fw, fh, stream,
                                             active_kernel_, active_swizzle_log2_,
-                                            b.w1_fp8, b.w1_sc);
+                                            b.w1_fp8, b.w1_sc, b.w1_i8, b.w1_i8_sc);
                     launch_conv3x3_c32_res_gate(cur, d_buf_b_, b.w2, b.b2,
                                                 b.wg, b.bg, gk, cur, fw, fh, stream,
                                                 active_kernel_, active_swizzle_log2_,
-                                                b.w2_fp8, b.w2_sc, b.wg_fp8, b.wg_sc);
+                                                b.w2_fp8, b.w2_sc, b.wg_fp8, b.wg_sc,
+                                                b.w2_i8, b.w2_i8_sc);
                 }
             }
             launch_head_to_surface(cur, fw, fh, feat_ox, feat_oy,
                                    in, tx, ty, out,
                                    d_head_res_w_, d_head_res_b_,
                                    d_head_near_w_, d_head_near_b_,
-                                   sc, tw, th, stream);
+                                   sc, tw, th, stream,
+                                   active_kernel_ == KernelVariant::SimtFp32 ||
+                                   (active_kernel_ == KernelVariant::Dp4aInt8 && !gpu_info_.has_tensor_cores));
         }
     }
     reset_l2_persistence(stream);

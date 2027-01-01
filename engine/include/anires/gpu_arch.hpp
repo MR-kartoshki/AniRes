@@ -7,6 +7,8 @@ namespace anires {
 
 enum class GpuArch {
     Generic = 0,
+    Pascal,
+    TuringGtx,
     Turing,
     Ampere,
     Ada,
@@ -15,6 +17,8 @@ enum class GpuArch {
 
 enum class KernelVariant {
     Auto = 0,
+    SimtFp32,
+    Dp4aInt8,
     TuringLowSmem,
     WmmaV5,
     MmaV7,
@@ -25,6 +29,7 @@ enum class KernelVariant {
 
 enum class Precision {
     FP16 = 0,
+    INT8,
     FP8,
 };
 
@@ -42,6 +47,8 @@ struct GpuInfo {
     GpuArch arch = GpuArch::Generic;
     std::string arch_name = "generic";
 
+    bool has_tensor_cores = true;
+    bool has_dp4a = false;
     bool has_cp_async = false;
     bool has_mma_m16n8k16 = false;
     bool has_l2_persistence = false;
@@ -49,6 +56,7 @@ struct GpuInfo {
     bool has_tma_stmatrix = false;
     bool has_nvdec_av1 = false;
     bool has_nvenc_av1 = false;
+    bool has_nvenc_hevc_bframes = true;
 
     KernelVariant default_kernel = KernelVariant::WmmaV5;
     int recommended_swizzle_log2 = 0;

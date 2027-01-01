@@ -25,6 +25,23 @@ std::string escape_json(const std::string& s) {
     return out;
 }
 
+bool is_turing_non_tensor_sku(const std::string& lower_name) {
+    return lower_name.find("gtx 16") != std::string::npos ||
+           lower_name.find("quadro t") != std::string::npos ||
+           lower_name.find("t400") != std::string::npos ||
+           lower_name.find("t600") != std::string::npos ||
+           lower_name.find("t1000") != std::string::npos ||
+           lower_name.find("t1200") != std::string::npos ||
+           lower_name.find("t2000") != std::string::npos ||
+           lower_name.find("mx4") != std::string::npos ||
+           lower_name.find("mx5") != std::string::npos;
+}
+
+bool is_tu117_no_hevc_bframes(const std::string& lower_name) {
+    return lower_name.find("gtx 1650") != std::string::npos &&
+           lower_name.find("super") == std::string::npos;
+}
+
 int compute_recommended_band_height(int l2_bytes) {
     if (l2_bytes < 24 * 1024 * 1024) return 0;
     const double budget = 0.80 * static_cast<double>(l2_bytes);
@@ -42,6 +59,8 @@ int compute_recommended_band_height(int l2_bytes) {
 
 const char* gpu_arch_name(GpuArch arch) {
     switch (arch) {
+        case GpuArch::Pascal: return "pascal";
+        case GpuArch::TuringGtx: return "turing-gtx";
         case GpuArch::Turing: return "turing";
         case GpuArch::Ampere: return "ampere";
         case GpuArch::Ada: return "ada";
@@ -53,6 +72,8 @@ const char* gpu_arch_name(GpuArch arch) {
 const char* kernel_variant_name(KernelVariant v) {
     switch (v) {
         case KernelVariant::Auto: return "auto";
+        case KernelVariant::SimtFp32: return "simt-fp32";
+        case KernelVariant::Dp4aInt8: return "dp4a-int8";
         case KernelVariant::TuringLowSmem: return "turing";
         case KernelVariant::WmmaV5: return "wmma-v5";
         case KernelVariant::MmaV7: return "mma-v7";
@@ -64,12 +85,16 @@ const char* kernel_variant_name(KernelVariant v) {
 }
 
 const char* precision_name(Precision p) {
-    return (p == Precision::FP8) ? "fp8" : "fp16";
+    if (p == Precision::FP8) return "fp8";
+    if (p == Precision::INT8) return "int8";
+    return "fp16";
 }
 
 KernelVariant parse_kernel_variant(const std::string& s) {
     const std::string k = to_lower(s);
     if (k.empty() || k == "auto") return KernelVariant::Auto;
+    if (k == "simt-fp32" || k == "simt" || k == "gtx" || k == "pascal") return KernelVariant::SimtFp32;
+    if (k == "dp4a-int8" || k == "dp4a" || k == "int8") return KernelVariant::Dp4aInt8;
     if (k == "turing" || k == "turing-low-smem" || k == "low-smem") return KernelVariant::TuringLowSmem;
     if (k == "wmma" || k == "wmma-v5" || k == "v5") return KernelVariant::WmmaV5;
     if (k == "mma" || k == "mma-v7" || k == "v7") return KernelVariant::MmaV7;
@@ -78,18 +103,47 @@ KernelVariant parse_kernel_variant(const std::string& s) {
     if (k == "fp8" || k == "fp8-qmma" || k == "qmma") return KernelVariant::Fp8Qmma;
     throw std::runtime_error(
         "Unknown kernel variant: " + s +
-        " (expected auto|turing|wmma-v5|mma-v7|mma-v8-16x16|bw-tma-v9|fp8-qmma)"
+        " (expected auto|simt-fp32|dp4a-int8|turing|wmma-v5|mma-v7|mma-v8-16x16|bw-tma-v9|fp8-qmma)"
     );
 }
 
 Precision parse_precision(const std::string& s) {
     const std::string k = to_lower(s);
     if (k.empty() || k == "fp16" || k == "half") return Precision::FP16;
+    if (k == "int8" || k == "dp4a" || k == "int8-dp4a") return Precision::INT8;
     if (k == "fp8" || k == "e4m3" || k == "fp8-e4m3") return Precision::FP8;
-    throw std::runtime_error("Unknown precision: " + s + " (expected fp16|fp8)");
+    throw std::runtime_error("Unknown precision: " + s + " (expected fp16|int8|fp8)");
 }
 
 KernelVariant resolve_kernel_variant(KernelVariant requested, const GpuInfo& info, Precision precision) {
+    if (precision == Precision::INT8) {
+        if (!info.has_dp4a) {
+            throw std::runtime_error(
+                "DP4A INT8 requires Pascal sm_61+ (cc >= 6.1); detected " + info.name +
+                " (cc " + std::to_string(info.cc_major) + "." +
+                std::to_string(info.cc_minor) + "). Use --precision fp16."
+            );
+        }
+        if (requested == KernelVariant::Auto || requested == KernelVariant::Dp4aInt8) {
+            return KernelVariant::Dp4aInt8;
+        }
+        throw std::runtime_error(
+            std::string("Precision int8 requires kernel dp4a-int8 or auto, got ") +
+            kernel_variant_name(requested)
+        );
+    }
+
+    if (requested == KernelVariant::Dp4aInt8) {
+        if (!info.has_dp4a) {
+            throw std::runtime_error(
+                "Kernel dp4a-int8 requires Pascal sm_61+ (cc >= 6.1); detected " + info.name +
+                " (cc " + std::to_string(info.cc_major) + "." +
+                std::to_string(info.cc_minor) + ")."
+            );
+        }
+        return KernelVariant::Dp4aInt8;
+    }
+
     if (precision == Precision::FP8) {
         if (!info.has_fp8_qmma) {
             throw std::runtime_error(
@@ -119,6 +173,8 @@ KernelVariant resolve_kernel_variant(KernelVariant requested, const GpuInfo& inf
     }
 
     if (requested == KernelVariant::Auto) return info.default_kernel;
+    if (!info.has_tensor_cores) return KernelVariant::SimtFp32;
+    if (requested == KernelVariant::SimtFp32) return KernelVariant::SimtFp32;
     if (requested == KernelVariant::BlackwellTmaV9 && !info.has_tma_stmatrix) {
         return info.has_mma_m16n8k16 ? KernelVariant::MmaV7 : KernelVariant::TuringLowSmem;
     }
@@ -182,6 +238,7 @@ GpuInfo detect_gpu_info(int device) {
     }
 
     const int cc = info.cc_major * 10 + info.cc_minor;
+    const std::string lower_name = to_lower(info.name);
     if (cc >= 100) {
         info.arch = GpuArch::Blackwell;
     } else if (cc == 89) {
@@ -189,12 +246,16 @@ GpuInfo detect_gpu_info(int device) {
     } else if (cc >= 80 && cc < 90) {
         info.arch = GpuArch::Ampere;
     } else if (cc == 75) {
-        info.arch = GpuArch::Turing;
+        info.arch = is_turing_non_tensor_sku(lower_name) ? GpuArch::TuringGtx : GpuArch::Turing;
+    } else if (cc >= 60 && cc < 70) {
+        info.arch = GpuArch::Pascal;
     } else {
         info.arch = GpuArch::Generic;
     }
     info.arch_name = gpu_arch_name(info.arch);
 
+    info.has_tensor_cores = (cc >= 70 && info.arch != GpuArch::TuringGtx);
+    info.has_dp4a = (cc >= 61);
     info.has_cp_async = (cc >= 80);
     info.has_mma_m16n8k16 = (cc >= 80);
     info.has_l2_persistence = (info.persisting_l2_max_bytes > 0 && cc >= 80);
@@ -202,10 +263,18 @@ GpuInfo detect_gpu_info(int device) {
     info.has_tma_stmatrix = (cc >= 90);
     info.has_nvdec_av1 = (cc >= 80);
     info.has_nvenc_av1 = (cc == 89 || cc >= 100);
+    info.has_nvenc_hevc_bframes = (cc >= 75 && !is_tu117_no_hevc_bframes(lower_name));
     info.recommended_band_height = compute_recommended_band_height(info.l2_bytes);
 
     info.recommended_nvenc_preset = "p4";
     switch (info.arch) {
+        case GpuArch::Pascal:
+        case GpuArch::TuringGtx:
+            info.default_kernel = KernelVariant::SimtFp32;
+            info.recommended_swizzle_log2 = 0;
+            info.recommended_pool_size = 6;
+            info.recommended_queue_depth = 3;
+            break;
         case GpuArch::Turing:
             info.default_kernel = KernelVariant::TuringLowSmem;
             info.recommended_swizzle_log2 = 0;
@@ -231,11 +300,27 @@ GpuInfo detect_gpu_info(int device) {
             info.recommended_queue_depth = 16;
             break;
         default:
-            info.default_kernel = (cc >= 80) ? KernelVariant::WmmaV5 : KernelVariant::TuringLowSmem;
+            info.default_kernel = (cc >= 80) ? KernelVariant::WmmaV5 : KernelVariant::SimtFp32;
             info.recommended_swizzle_log2 = 0;
             info.recommended_pool_size = 16;
             info.recommended_queue_depth = 8;
             break;
+    }
+
+    // Tight VRAM scaling for 2-6 GB GPUs (GTX 1050/1060/1650/1660, RTX 2060/3050 laptops, etc.)
+    const double vram_gib = static_cast<double>(info.total_vram_bytes) / (1024.0 * 1024.0 * 1024.0);
+    if (vram_gib > 0.0 && vram_gib <= 3.5) {
+        info.recommended_pool_size = std::min(info.recommended_pool_size, 4);
+        info.recommended_queue_depth = std::min(info.recommended_queue_depth, 2);
+        if (info.recommended_band_height == 0 || info.recommended_band_height > 128) {
+            info.recommended_band_height = 128;
+        }
+    } else if (vram_gib > 3.5 && vram_gib <= 6.5) {
+        info.recommended_pool_size = std::min(info.recommended_pool_size, 6);
+        info.recommended_queue_depth = std::min(info.recommended_queue_depth, 3);
+        if (info.recommended_band_height == 0 || info.recommended_band_height > 256) {
+            info.recommended_band_height = 256;
+        }
     }
 
     return info;
@@ -252,12 +337,15 @@ std::string gpu_info_to_json(const GpuInfo& info) {
        << ",\"l2_bytes\":" << info.l2_bytes
        << ",\"persisting_l2_max_bytes\":" << info.persisting_l2_max_bytes
        << ",\"total_vram_mib\":" << (info.total_vram_bytes / (1024 * 1024))
+       << ",\"has_tensor_cores\":" << (info.has_tensor_cores ? "true" : "false")
+       << ",\"has_dp4a\":" << (info.has_dp4a ? "true" : "false")
        << ",\"has_cp_async\":" << (info.has_cp_async ? "true" : "false")
        << ",\"has_mma_m16n8k16\":" << (info.has_mma_m16n8k16 ? "true" : "false")
        << ",\"has_l2_persistence\":" << (info.has_l2_persistence ? "true" : "false")
        << ",\"has_fp8_qmma\":" << (info.has_fp8_qmma ? "true" : "false")
        << ",\"has_tma_stmatrix\":" << (info.has_tma_stmatrix ? "true" : "false")
        << ",\"has_nvdec_av1\":" << (info.has_nvdec_av1 ? "true" : "false")
+       << ",\"has_nvenc_hevc_bframes\":" << (info.has_nvenc_hevc_bframes ? "true" : "false")
        << ",\"has_nvenc_av1\":" << (info.has_nvenc_av1 ? "true" : "false")
        << ",\"default_kernel\":\"" << kernel_variant_name(info.default_kernel) << "\""
        << ",\"recommended_swizzle_log2\":" << info.recommended_swizzle_log2

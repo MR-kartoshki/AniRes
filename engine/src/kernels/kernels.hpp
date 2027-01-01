@@ -34,7 +34,7 @@ void launch_rgb_fp16_stem_nhwc(
 );
 
 // Multi-generation Tensor Core implicit-GEMM 3x3 conv (C=32->32) + bias + ReLU.
-// Supports TuringLowSmem, WmmaV5, MmaV7, MmaV8Tile16, BlackwellTmaV9 (sm_90+), Fp8Qmma (sm_89/sm_120+).
+// Supports SimtFp32, Dp4aInt8, TuringLowSmem, WmmaV5, MmaV7, MmaV8Tile16, BlackwellTmaV9 (sm_90+), Fp8Qmma (sm_89/sm_120+).
 void launch_conv3x3_c32_relu(
     const __half* in_nhwc,  // [h, w, 32]
     const __half* w_kio,    // [9, 32, 32]
@@ -45,7 +45,9 @@ void launch_conv3x3_c32_relu(
     KernelVariant variant = KernelVariant::WmmaV5,
     int swizzle_log2 = 0,
     const uint8_t* w_fp8_koi = nullptr,
-    const float* w_scale = nullptr
+    const float* w_scale = nullptr,
+    const int32_t* w_i8_koi4 = nullptr,
+    const float* w_i8_scale = nullptr
 );
 
 // Multi-generation Tensor Core fused conv2 (3x3) + gate (1x1) + tanh/linear + (x + r) * (1 + proj).
@@ -65,7 +67,9 @@ void launch_conv3x3_c32_res_gate(
     const uint8_t* w2_fp8_koi = nullptr,
     const float* w2_scale = nullptr,
     const uint8_t* wg_fp8_oi = nullptr,
-    const float* wg_scale = nullptr
+    const float* wg_scale = nullptr,
+    const int32_t* w2_i8_koi4 = nullptr,
+    const float* w2_i8_scale = nullptr
 );
 
 // One-time per-output-channel FP8 e4m3fn quantization + [K,I,O] -> [K,O,I] transpose for QMMA.
@@ -74,6 +78,17 @@ void launch_quantize_weights_fp8(
     uint8_t* w_fp8_koi,    // [k_count, 32, 32] (e4m3fn raw bytes, transposed O,I)
     float* w_scale,        // [32] per-output-channel scale (amax / 448.0f)
     int k_count,
+    cudaStream_t stream
+);
+
+// One-time per-output-channel symmetric INT8 quantization + [K,I,O] -> [K,O,I/4] pack for DP4A.
+void launch_quantize_weights_int8(
+    const __half* w_kio,   // [k_count, c_in, c_out]
+    int32_t* w_i8_koi4,    // [k_count, c_out, c_in/4] packed 4x int8_t
+    float* w_scale,        // [c_out] per-output-channel scale (amax / 127.0f)
+    int k_count,
+    int c_in,
+    int c_out,
     cudaStream_t stream
 );
 
@@ -104,7 +119,8 @@ void launch_head_to_surface(
     const __half* b_near,    // [3*s*s]
     int scale,
     int tile_w, int tile_h,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool use_simt = false
 );
 
 // Direct head -> FP16 NCHW RGB (for strict parity tests against PyTorch folded()).
@@ -122,7 +138,8 @@ void launch_head_to_rgb_fp16(
     const __half* b_near,    // [3*s*s]
     int scale,
     int tile_w, int tile_h,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool use_simt = false
 );
 
 // Vectorized 16-byte exact equality check for NV12 / P010 pitched CUDA frames.

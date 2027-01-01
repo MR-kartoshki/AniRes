@@ -4,7 +4,9 @@
 #include <cuda_fp8.h>
 #include <mma.h>
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
 using namespace nvcuda;
+#endif
 
 namespace anires {
 
@@ -81,6 +83,7 @@ __global__ void __launch_bounds__(128, 2) conv3x3_c32_relu_turing_kernel(
     __half* __restrict__ out_nhwc,
     int w, int h, int grid_x, int grid_y, int swizzle_log2
 ) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     int tile_x, tile_y;
     if (!swizzle_cta_2d(grid_x, grid_y, swizzle_log2, tile_x, tile_y)) return;
 
@@ -193,6 +196,7 @@ __global__ void __launch_bounds__(128, 2) conv3x3_c32_relu_turing_kernel(
             *reinterpret_cast<uint4*>(out_nhwc + (static_cast<size_t>(gy) * w + gx) * C + c8) = packed;
         }
     }
+#endif
 }
 
 template <int GATE_KIND>
@@ -206,6 +210,7 @@ __global__ void __launch_bounds__(128, 2) conv3x3_c32_res_gate_turing_kernel(
     __half* __restrict__ out_nhwc,
     int w, int h, int grid_x, int grid_y, int swizzle_log2
 ) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     int tile_x, tile_y;
     if (!swizzle_cta_2d(grid_x, grid_y, swizzle_log2, tile_x, tile_y)) return;
 
@@ -423,6 +428,7 @@ __global__ void __launch_bounds__(128, 2) conv3x3_c32_res_gate_turing_kernel(
             }
         }
     }
+#endif
 }
 
 // ===========================================================================
@@ -436,6 +442,7 @@ __global__ void __launch_bounds__(128, 3) conv3x3_c32_relu_v5_kernel(
     __half* __restrict__ out_nhwc,
     int w, int h, int grid_x, int grid_y, int swizzle_log2
 ) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     int tile_x, tile_y;
     if (!swizzle_cta_2d(grid_x, grid_y, swizzle_log2, tile_x, tile_y)) return;
 
@@ -551,6 +558,7 @@ __global__ void __launch_bounds__(128, 3) conv3x3_c32_relu_v5_kernel(
             *reinterpret_cast<uint4*>(out_nhwc + (static_cast<size_t>(gy) * w + gx) * C + c8) = packed;
         }
     }
+#endif
 }
 
 template <int GATE_KIND>
@@ -564,6 +572,7 @@ __global__ void __launch_bounds__(128, 3) conv3x3_c32_res_gate_v5_kernel(
     __half* __restrict__ out_nhwc,
     int w, int h, int grid_x, int grid_y, int swizzle_log2
 ) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     int tile_x, tile_y;
     if (!swizzle_cta_2d(grid_x, grid_y, swizzle_log2, tile_x, tile_y)) return;
 
@@ -790,6 +799,7 @@ __global__ void __launch_bounds__(128, 3) conv3x3_c32_res_gate_v5_kernel(
             }
         }
     }
+#endif
 }
 
 // ===========================================================================
@@ -2745,11 +2755,419 @@ void launch_quantize_weights_fp8(
     quantize_weights_fp8_kernel<<<1, 32, 0, stream>>>(w_kio, w_fp8_koi, w_scale, k_count);
 }
 
+// ---------------------------------------------------------------------------
+// Variant 0: SIMT FP16-storage / FP32-accumulation (Pascal SM61 & GTX 16 SM75)
+// Zero WMMA/MMA/cp.async. 8x8 halo tile cached in <6 KB shared memory.
+// ---------------------------------------------------------------------------
+__global__ void conv3x3_c32_relu_simt_fp32_kernel(
+    const __half* __restrict__ in_nhwc,
+    const __half* __restrict__ w_kio,  // [9, 32, 32]
+    const __half* __restrict__ bias,   // [32]
+    __half* __restrict__ out_nhwc,
+    int w, int h
+) {
+    constexpr int TW = 8, TH = 8, C = 32;
+    const int bx = blockIdx.x * TW;
+    const int by = blockIdx.y * TH;
+    const int tid = threadIdx.x;  // 256 threads: 4 threads per pixel, 8 output channels per thread
+    __shared__ __half s_in[TH + 2][TW + 2][C];
+
+    for (int idx = tid; idx < (TH + 2) * (TW + 2) * (C / 4); idx += blockDim.x) {
+        int c4 = idx % (C / 4);
+        int p = idx / (C / 4);
+        int sy = p / (TW + 2);
+        int sx = p % (TW + 2);
+        int gy = by + sy - 1;
+        int gx = bx + sx - 1;
+        uint2 v = make_uint2(0u, 0u);
+        if (gx >= 0 && gx < w && gy >= 0 && gy < h) {
+            v = __ldg(reinterpret_cast<const uint2*>(in_nhwc + (static_cast<size_t>(gy) * w + gx) * C) + c4);
+        }
+        *reinterpret_cast<uint2*>(&s_in[sy][sx][c4 * 4]) = v;
+    }
+    __syncthreads();
+
+    const int px = tid >> 2;  // 0..63
+    const int cg = tid & 3;   // 0..3
+    const int ly = px / TW;
+    const int lx = px % TW;
+    const int gx = bx + lx;
+    const int gy = by + ly;
+    if (gx >= w || gy >= h) return;
+
+    const int oc_base = cg * 8;
+    float acc[8];
+    #pragma unroll
+    for (int o = 0; o < 8; ++o) acc[o] = __half2float(__ldg(&bias[oc_base + o]));
+
+    for (int ky = 0; ky < 3; ++ky) {
+        for (int kx = 0; kx < 3; ++kx) {
+            const __half* src = s_in[ly + ky][lx + kx];
+            const __half* wk = w_kio + (ky * 3 + kx) * C * C;
+            #pragma unroll
+            for (int ic = 0; ic < C; ++ic) {
+                float a = __half2float(src[ic]);
+                const __half* wr = wk + ic * C + oc_base;
+                #pragma unroll
+                for (int o = 0; o < 8; ++o) acc[o] = fmaf(a, __half2float(__ldg(&wr[o])), acc[o]);
+            }
+        }
+    }
+    __half* dst = out_nhwc + (static_cast<size_t>(gy) * w + gx) * C + oc_base;
+    #pragma unroll
+    for (int o = 0; o < 8; ++o) dst[o] = __float2half(acc[o] > 0.0f ? acc[o] : 0.0f);
+}
+
+template <int GATE_KIND>
+__global__ void conv3x3_c32_res_gate_simt_fp32_kernel(
+    const __half* __restrict__ x_nhwc,
+    const __half* __restrict__ h_nhwc,
+    const __half* __restrict__ w2_kio,
+    const __half* __restrict__ b2,
+    const __half* __restrict__ wg_io,
+    const __half* __restrict__ bg,
+    __half* __restrict__ out_nhwc,
+    int w, int h
+) {
+    constexpr int TW = 8, TH = 8, C = 32;
+    const int bx = blockIdx.x * TW;
+    const int by = blockIdx.y * TH;
+    const int tid = threadIdx.x;  // 64 threads: 1 thread per pixel
+    __shared__ __half s_in[TH + 2][TW + 2][C];
+
+    for (int idx = tid; idx < (TH + 2) * (TW + 2) * (C / 4); idx += blockDim.x) {
+        int c4 = idx % (C / 4);
+        int p = idx / (C / 4);
+        int sy = p / (TW + 2);
+        int sx = p % (TW + 2);
+        int gy = by + sy - 1;
+        int gx = bx + sx - 1;
+        uint2 v = make_uint2(0u, 0u);
+        if (gx >= 0 && gx < w && gy >= 0 && gy < h) {
+            v = __ldg(reinterpret_cast<const uint2*>(h_nhwc + (static_cast<size_t>(gy) * w + gx) * C) + c4);
+        }
+        *reinterpret_cast<uint2*>(&s_in[sy][sx][c4 * 4]) = v;
+    }
+    __syncthreads();
+
+    const int ly = tid / TW;
+    const int lx = tid % TW;
+    const int gx = bx + lx;
+    const int gy = by + ly;
+    if (gx >= w || gy >= h) return;
+
+    const size_t off = (static_cast<size_t>(gy) * w + gx) * C;
+    float base_v[C];
+    for (int oc = 0; oc < C; ++oc) {
+        float acc = __half2float(__ldg(&b2[oc]));
+        for (int ky = 0; ky < 3; ++ky) {
+            for (int kx = 0; kx < 3; ++kx) {
+                const __half* src = s_in[ly + ky][lx + kx];
+                const __half* wk = w2_kio + (ky * 3 + kx) * C * C + oc;
+                #pragma unroll
+                for (int ic = 0; ic < C; ++ic) {
+                    acc = fmaf(__half2float(src[ic]), __half2float(__ldg(&wk[ic * C])), acc);
+                }
+            }
+        }
+        base_v[oc] = acc;
+    }
+
+    if constexpr (GATE_KIND == 0) {
+        for (int oc = 0; oc < C; ++oc) {
+            float x_v = __half2float(__ldg(&x_nhwc[off + oc]));
+            out_nhwc[off + oc] = __float2half(x_v + base_v[oc]);
+        }
+    } else {
+        for (int oc = 0; oc < C; ++oc) {
+            float g = __half2float(__ldg(&bg[oc]));
+            #pragma unroll
+            for (int ic = 0; ic < C; ++ic) {
+                g = fmaf(base_v[ic], __half2float(__ldg(&wg_io[ic * C + oc])), g);
+            }
+            if constexpr (GATE_KIND == 2) g = 0.5f * tanhf(g);
+            float x_v = __half2float(__ldg(&x_nhwc[off + oc]));
+            out_nhwc[off + oc] = __float2half((x_v + base_v[oc]) * (1.0f + g));
+        }
+    }
+}
+
+// ===========================================================================
+// Variant 7: Mixed-Precision DP4A INT8 (Pascal SM61 & GTX Turing SM75)
+// - One-time per-output-channel symmetric INT8 weights packed [K, O, I/4].
+// - Dynamic per-pixel symmetric INT8 activations inside shared memory.
+// - Hardware __dp4a accumulate in INT32 per tap, folded into FP32 across taps.
+// - Stem, head, residual skip, and 1x1 gate remain FP16-storage/FP32-acc.
+// ===========================================================================
+__device__ __forceinline__ int8_t clamp_i8_sym(float v) {
+    int q = __float2int_rn(v);
+    return static_cast<int8_t>(max(-127, min(127, q)));
+}
+
+__device__ __forceinline__ int32_t dp4a_i8(int32_t a4, int32_t b4, int32_t c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a4, b4, c);
+#else
+    const int8_t* a = reinterpret_cast<const int8_t*>(&a4);
+    const int8_t* b = reinterpret_cast<const int8_t*>(&b4);
+    return c + int32_t(a[0]) * int32_t(b[0]) + int32_t(a[1]) * int32_t(b[1])
+             + int32_t(a[2]) * int32_t(b[2]) + int32_t(a[3]) * int32_t(b[3]);
+#endif
+}
+
+__global__ void quantize_weights_int8_kernel(
+    const __half* __restrict__ w_kio,   // [k_count, c_in, c_out]
+    int32_t* __restrict__ w_i8_koi4,    // [k_count, c_out, c_in/4]
+    float* __restrict__ w_scale,        // [c_out]
+    int k_count, int c_in, int c_out
+) {
+    const int oc = blockIdx.x * blockDim.x + threadIdx.x;
+    if (oc >= c_out) return;
+    const int c_in4 = c_in >> 2;
+    float amax = 0.0f;
+    for (int k = 0; k < k_count; ++k) {
+        for (int ic = 0; ic < c_in; ++ic) {
+            float v = fabsf(__half2float(w_kio[(k * c_in + ic) * c_out + oc]));
+            if (v > amax) amax = v;
+        }
+    }
+    const float sc = fmaxf(amax / 127.0f, 1e-8f);
+    const float inv_sc = 1.0f / sc;
+    w_scale[oc] = sc;
+    for (int k = 0; k < k_count; ++k) {
+        for (int g = 0; g < c_in4; ++g) {
+            const int ic0 = g << 2;
+            uint32_t packed = 0;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float v = __half2float(w_kio[(k * c_in + ic0 + j) * c_out + oc]) * inv_sc;
+                uint8_t b = static_cast<uint8_t>(clamp_i8_sym(v));
+                packed |= (static_cast<uint32_t>(b) << (j * 8));
+            }
+            w_i8_koi4[(k * c_out + oc) * c_in4 + g] = static_cast<int32_t>(packed);
+        }
+    }
+}
+
+void launch_quantize_weights_int8(
+    const __half* w_kio, int32_t* w_i8_koi4, float* w_scale,
+    int k_count, int c_in, int c_out, cudaStream_t stream
+) {
+    const int threads = 64;
+    const int blocks = (c_out + threads - 1) / threads;
+    quantize_weights_int8_kernel<<<blocks, threads, 0, stream>>>(
+        w_kio, w_i8_koi4, w_scale, k_count, c_in, c_out
+    );
+}
+
+__global__ void conv3x3_c32_relu_dp4a_int8_kernel(
+    const __half* __restrict__ in_nhwc,
+    const int32_t* __restrict__ w_i8_koi4,  // [9, 32, 8]
+    const float* __restrict__ w_scale,      // [32]
+    const __half* __restrict__ bias,        // [32]
+    __half* __restrict__ out_nhwc,
+    int w, int h
+) {
+    constexpr int TW = 8, TH = 8, C4 = C / 4;
+    __shared__ int32_t s_in_q[TH + 2][TW + 2][C4];
+    __shared__ float s_act_sc[TH + 2][TW + 2];
+
+    const int bx = blockIdx.x * TW;
+    const int by = blockIdx.y * TH;
+    const int tid = threadIdx.x;  // 256 threads: 4 threads per pixel, 8 ch/thread
+
+    // Load and dynamically quantize 10x10 pixel tile (1 thread per pixel).
+    for (int idx = tid; idx < (TH + 2) * (TW + 2); idx += blockDim.x) {
+        const int sy = idx / (TW + 2);
+        const int sx = idx % (TW + 2);
+        const int gy = by + sy - 1;
+        const int gx = bx + sx - 1;
+        if (gx >= 0 && gx < w && gy >= 0 && gy < h) {
+            const __half* src = in_nhwc + (static_cast<size_t>(gy) * w + gx) * C;
+            float vals[C];
+            float amax = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < C; ++c) {
+                float v = __half2float(__ldg(&src[c]));
+                vals[c] = v;
+                float av = fabsf(v);
+                if (av > amax) amax = av;
+            }
+            const float sc = amax / 127.0f;
+            const float inv_sc = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
+            s_act_sc[sy][sx] = sc;
+            #pragma unroll
+            for (int g = 0; g < C4; ++g) {
+                uint32_t p = 0;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint8_t b = static_cast<uint8_t>(clamp_i8_sym(vals[g * 4 + j] * inv_sc));
+                    p |= (static_cast<uint32_t>(b) << (j * 8));
+                }
+                s_in_q[sy][sx][g] = static_cast<int32_t>(p);
+            }
+        } else {
+            s_act_sc[sy][sx] = 0.0f;
+            #pragma unroll
+            for (int g = 0; g < C4; ++g) s_in_q[sy][sx][g] = 0;
+        }
+    }
+    __syncthreads();
+
+    const int px = tid >> 2;
+    const int cg = tid & 3;
+    const int ly = px / TW;
+    const int lx = px % TW;
+    const int gx = bx + lx;
+    const int gy = by + ly;
+    if (gx >= w || gy >= h) return;
+
+    const int oc_base = cg * 8;
+    float acc_f[8];
+    #pragma unroll
+    for (int o = 0; o < 8; ++o) acc_f[o] = 0.0f;
+
+    #pragma unroll
+    for (int ky = 0; ky < 3; ++ky) {
+        #pragma unroll
+        for (int kx = 0; kx < 3; ++kx) {
+            const float a_sc = s_act_sc[ly + ky][lx + kx];
+            if (a_sc == 0.0f) continue;
+            const int32_t* a_vec = s_in_q[ly + ky][lx + kx];
+            const int kp = ky * 3 + kx;
+            const int32_t* wk = w_i8_koi4 + (kp * C + oc_base) * C4;
+            #pragma unroll
+            for (int o = 0; o < 8; ++o) {
+                int32_t tap = 0;
+                const int32_t* wr = wk + o * C4;
+                #pragma unroll
+                for (int g = 0; g < C4; ++g) {
+                    tap = dp4a_i8(a_vec[g], __ldg(&wr[g]), tap);
+                }
+                acc_f[o] = fmaf(static_cast<float>(tap), a_sc, acc_f[o]);
+            }
+        }
+    }
+    __half* dst = out_nhwc + (static_cast<size_t>(gy) * w + gx) * C + oc_base;
+    #pragma unroll
+    for (int o = 0; o < 8; ++o) {
+        float v = acc_f[o] * __ldg(&w_scale[oc_base + o]) + __half2float(__ldg(&bias[oc_base + o]));
+        dst[o] = __float2half(v > 0.0f ? v : 0.0f);
+    }
+}
+
+template <int GATE_KIND>
+__global__ void conv3x3_c32_res_gate_dp4a_int8_kernel(
+    const __half* __restrict__ x_nhwc,
+    const __half* __restrict__ h_nhwc,
+    const int32_t* __restrict__ w2_i8_koi4,
+    const float* __restrict__ w2_scale,
+    const __half* __restrict__ b2,
+    const __half* __restrict__ wg_io,
+    const __half* __restrict__ bg,
+    __half* __restrict__ out_nhwc,
+    int w, int h
+) {
+    constexpr int TW = 8, TH = 8, C4 = C / 4;
+    __shared__ int32_t s_in_q[TH + 2][TW + 2][C4];
+    __shared__ float s_act_sc[TH + 2][TW + 2];
+
+    const int bx = blockIdx.x * TW;
+    const int by = blockIdx.y * TH;
+    const int tid = threadIdx.x;  // 64 threads: 1 thread per pixel
+
+    for (int idx = tid; idx < (TH + 2) * (TW + 2); idx += blockDim.x) {
+        const int sy = idx / (TW + 2);
+        const int sx = idx % (TW + 2);
+        const int gy = by + sy - 1;
+        const int gx = bx + sx - 1;
+        if (gx >= 0 && gx < w && gy >= 0 && gy < h) {
+            const __half* src = h_nhwc + (static_cast<size_t>(gy) * w + gx) * C;
+            float vals[C];
+            float amax = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < C; ++c) {
+                float v = __half2float(__ldg(&src[c]));
+                vals[c] = v;
+                float av = fabsf(v);
+                if (av > amax) amax = av;
+            }
+            const float sc = amax / 127.0f;
+            const float inv_sc = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
+            s_act_sc[sy][sx] = sc;
+            #pragma unroll
+            for (int g = 0; g < C4; ++g) {
+                uint32_t p = 0;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint8_t b = static_cast<uint8_t>(clamp_i8_sym(vals[g * 4 + j] * inv_sc));
+                    p |= (static_cast<uint32_t>(b) << (j * 8));
+                }
+                s_in_q[sy][sx][g] = static_cast<int32_t>(p);
+            }
+        } else {
+            s_act_sc[sy][sx] = 0.0f;
+            #pragma unroll
+            for (int g = 0; g < C4; ++g) s_in_q[sy][sx][g] = 0;
+        }
+    }
+    __syncthreads();
+
+    const int ly = tid / TW;
+    const int lx = tid % TW;
+    const int gx = bx + lx;
+    const int gy = by + ly;
+    if (gx >= w || gy >= h) return;
+
+    const size_t off = (static_cast<size_t>(gy) * w + gx) * C;
+    float base_v[C];
+    for (int oc = 0; oc < C; ++oc) {
+        float acc_f = 0.0f;
+        #pragma unroll
+        for (int ky = 0; ky < 3; ++ky) {
+            #pragma unroll
+            for (int kx = 0; kx < 3; ++kx) {
+                const float a_sc = s_act_sc[ly + ky][lx + kx];
+                if (a_sc == 0.0f) continue;
+                const int32_t* a_vec = s_in_q[ly + ky][lx + kx];
+                const int32_t* wr = w2_i8_koi4 + ((ky * 3 + kx) * C + oc) * C4;
+                int32_t tap = 0;
+                #pragma unroll
+                for (int g = 0; g < C4; ++g) {
+                    tap = dp4a_i8(a_vec[g], __ldg(&wr[g]), tap);
+                }
+                acc_f = fmaf(static_cast<float>(tap), a_sc, acc_f);
+            }
+        }
+        const float conv_v = acc_f * __ldg(&w2_scale[oc]) + __half2float(__ldg(&b2[oc]));
+        base_v[oc] = conv_v;
+    }
+
+    if constexpr (GATE_KIND == 0) {
+        for (int oc = 0; oc < C; ++oc) {
+            float x_v = __half2float(__ldg(&x_nhwc[off + oc]));
+            out_nhwc[off + oc] = __float2half(x_v + base_v[oc]);
+        }
+    } else {
+        for (int oc = 0; oc < C; ++oc) {
+            float g = __half2float(__ldg(&bg[oc]));
+            #pragma unroll
+            for (int ic = 0; ic < C; ++ic) {
+                g = fmaf(base_v[ic], __half2float(__ldg(&wg_io[ic * C + oc])), g);
+            }
+            if constexpr (GATE_KIND == 2) g = 0.5f * tanhf(g);
+            float x_v = __half2float(__ldg(&x_nhwc[off + oc]));
+            out_nhwc[off + oc] = __float2half((x_v + base_v[oc]) * (1.0f + g));
+        }
+    }
+}
+
 void launch_conv3x3_c32_relu(
     const __half* in_nhwc, const __half* w_kio, const __half* bias,
     __half* out_nhwc, int w, int h, cudaStream_t stream,
     KernelVariant variant, int swizzle_log2,
-    const uint8_t* w_fp8_koi, const float* w_scale
+    const uint8_t* w_fp8_koi, const float* w_scale,
+    const int32_t* w_i8_koi4, const float* w_i8_scale
 ) {
     ensure_block_attrs();
     const int gx = (w + TILE_W - 1) / TILE_W;
@@ -2758,6 +3176,18 @@ void launch_conv3x3_c32_relu(
     dim3 grid = (swizzle_log2 > 0) ? dim3(gx * gy, 1) : dim3(gx, gy);
 
     switch (variant) {
+        case KernelVariant::SimtFp32: {
+            dim3 sg((w + 7) / 8, (h + 7) / 8);
+            conv3x3_c32_relu_simt_fp32_kernel<<<sg, dim3(256, 1), 0, stream>>>(
+                in_nhwc, w_kio, bias, out_nhwc, w, h);
+            break;
+        }
+        case KernelVariant::Dp4aInt8: {
+            dim3 sg((w + 7) / 8, (h + 7) / 8);
+            conv3x3_c32_relu_dp4a_int8_kernel<<<sg, dim3(256, 1), 0, stream>>>(
+                in_nhwc, w_i8_koi4, w_i8_scale, bias, out_nhwc, w, h);
+            break;
+        }
         case KernelVariant::TuringLowSmem:
             conv3x3_c32_relu_turing_kernel<<<grid, block, 0, stream>>>(
                 in_nhwc, w_kio, bias, out_nhwc, w, h, gx, gy, swizzle_log2);
@@ -2798,7 +3228,8 @@ void launch_conv3x3_c32_res_gate(
     GateKind gate_kind, __half* out_nhwc, int w, int h, cudaStream_t stream,
     KernelVariant variant, int swizzle_log2,
     const uint8_t* w2_fp8_koi, const float* w2_scale,
-    const uint8_t* wg_fp8_oi, const float* wg_scale
+    const uint8_t* wg_fp8_oi, const float* wg_scale,
+    const int32_t* w2_i8_koi4, const float* w2_i8_scale
 ) {
     ensure_block_attrs();
     const int gx = (w + TILE_W - 1) / TILE_W;
@@ -2817,6 +3248,36 @@ void launch_conv3x3_c32_res_gate(
     };
 
     switch (variant) {
+        case KernelVariant::SimtFp32: {
+            dim3 sg((w + 7) / 8, (h + 7) / 8);
+            dim3 sb(64, 1);
+            if (gate_kind == GateKind::Tanh) {
+                conv3x3_c32_res_gate_simt_fp32_kernel<2><<<sg, sb, 0, stream>>>(
+                    x_nhwc, h_nhwc, w2_kio, b2, wg_io, bg, out_nhwc, w, h);
+            } else if (gate_kind == GateKind::Linear) {
+                conv3x3_c32_res_gate_simt_fp32_kernel<1><<<sg, sb, 0, stream>>>(
+                    x_nhwc, h_nhwc, w2_kio, b2, wg_io, bg, out_nhwc, w, h);
+            } else {
+                conv3x3_c32_res_gate_simt_fp32_kernel<0><<<sg, sb, 0, stream>>>(
+                    x_nhwc, h_nhwc, w2_kio, b2, wg_io, bg, out_nhwc, w, h);
+            }
+            break;
+        }
+        case KernelVariant::Dp4aInt8: {
+            dim3 sg((w + 7) / 8, (h + 7) / 8);
+            dim3 sb(64, 1);
+            if (gate_kind == GateKind::Tanh) {
+                conv3x3_c32_res_gate_dp4a_int8_kernel<2><<<sg, sb, 0, stream>>>(
+                    x_nhwc, h_nhwc, w2_i8_koi4, w2_i8_scale, b2, wg_io, bg, out_nhwc, w, h);
+            } else if (gate_kind == GateKind::Linear) {
+                conv3x3_c32_res_gate_dp4a_int8_kernel<1><<<sg, sb, 0, stream>>>(
+                    x_nhwc, h_nhwc, w2_i8_koi4, w2_i8_scale, b2, wg_io, bg, out_nhwc, w, h);
+            } else {
+                conv3x3_c32_res_gate_dp4a_int8_kernel<0><<<sg, sb, 0, stream>>>(
+                    x_nhwc, h_nhwc, w2_i8_koi4, w2_i8_scale, b2, wg_io, bg, out_nhwc, w, h);
+            }
+            break;
+        }
         case KernelVariant::TuringLowSmem:
             launch_gk(conv3x3_c32_res_gate_turing_kernel<0>,
                       conv3x3_c32_res_gate_turing_kernel<1>,

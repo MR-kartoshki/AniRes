@@ -1,4 +1,5 @@
 #include "anires/v2_backend.hpp"
+#include "kernels.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -7,7 +8,9 @@
 #include <mma.h>
 #include <stdexcept>
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
 using namespace nvcuda;
+#endif
 
 namespace anires {
 
@@ -414,6 +417,7 @@ __global__ void p2_stem_nhwc_kernel(
     __half* __restrict__ out_nhwc,     // [ch, cw, C]
     int cw, int ch, int C
 ) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     constexpr int TW = 8, TH = 8, BN = 32;
     const int bx = blockIdx.x * TW;
     const int by = blockIdx.y * TH;
@@ -532,6 +536,7 @@ __global__ void p2_stem_nhwc_kernel(
             *reinterpret_cast<uint4*>(out_nhwc + (static_cast<size_t>(gy) * cw + gx) * C + oc_base + c8) = packed;
         }
     }
+#endif
 }
 
 // ============================================================================
@@ -750,6 +755,7 @@ __global__ void conv3x3_tc_nhwc_kernel(
     __half* __restrict__ out_nhwc,       // [ch, cw, Cout]
     int cw, int ch, int Cin, int Cout
 ) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     constexpr int TW = 8, TH = 8, BN = 64, BK = 16;
     const int bx = blockIdx.x * TW;
     const int by = blockIdx.y * TH;
@@ -860,6 +866,7 @@ __global__ void conv3x3_tc_nhwc_kernel(
             *reinterpret_cast<uint4*>(out_nhwc + goff) = packed;
         }
     }
+#endif
 }
 
 // ============================================================================
@@ -1043,6 +1050,7 @@ __global__ void gate_1x1_res_kernel(
     __half* __restrict__ out_nhwc,
     int total_px, int C
 ) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     constexpr int BM = 64, BN = 64, BK = 16;
     const int p_base = blockIdx.x * BM;
     const int oc_base = blockIdx.y * BN;
@@ -1146,6 +1154,7 @@ __global__ void gate_1x1_res_kernel(
             *reinterpret_cast<uint4*>(out_nhwc + off) = ov;
         }
     }
+#endif
 }
 
 // ============================================================================
@@ -1310,10 +1319,20 @@ void cuda_check(cudaError_t err, const char* msg) {
 
 }  // namespace
 
-NativeAniResV2Backend::NativeAniResV2Backend(const std::string& model_path)
-    : model_(load_asr_model(model_path)), gpu_info_(detect_gpu_info(0)) {
+NativeAniResV2Backend::NativeAniResV2Backend(
+    const std::string& model_path,
+    KernelVariant kernel_override,
+    Precision precision
+)
+    : model_(load_asr_model(model_path)),
+      gpu_info_(detect_gpu_info(0)),
+      precision_(precision),
+      active_kernel_(resolve_kernel_variant(kernel_override, gpu_info_, precision)) {
     if (!model_.is_v2) {
         throw std::runtime_error("NativeAniResV2Backend requires an ASR2 model");
+    }
+    if (active_kernel_ == KernelVariant::Dp4aInt8) {
+        precision_ = Precision::INT8;
     }
     const int C = static_cast<int>(model_.width());
     const int E = static_cast<int>(model_.expand());
@@ -1343,12 +1362,57 @@ NativeAniResV2Backend::NativeAniResV2Backend(const std::string& model_path)
     w_head_ = ptr; ptr += 9 * C * out_c_pad_;
     b_head_ = ptr; ptr += out_c_pad_;
 
-    const char* arch_tag = (gpu_info_.cc_major >= 8) ? "mma-sm80" : "wmma-sm75";
+    const char* env_dp4a = std::getenv("ANIRES_FORCE_DP4A");
+    const bool force_dp4a = env_dp4a && env_dp4a[0] == '1';
+    if (force_dp4a && gpu_info_.has_dp4a) {
+        active_kernel_ = KernelVariant::Dp4aInt8;
+        precision_ = Precision::INT8;
+    }
+
+    if (precision_ == Precision::INT8 || active_kernel_ == KernelVariant::Dp4aInt8) {
+        if ((C % 4) != 0 || (E % 4) != 0) {
+            throw std::runtime_error("DP4A INT8 ASR2 requires C and E divisible by 4");
+        }
+        allocate_int8_weights();
+    }
+
+    const char* arch_tag = (active_kernel_ == KernelVariant::Dp4aInt8) ? "dp4a-int8"
+                         : (active_kernel_ == KernelVariant::SimtFp32 || !gpu_info_.has_tensor_cores) ? "simt-fp32"
+                         : (gpu_info_.cc_major >= 8) ? "mma-sm80" : "wmma-sm75";
     backend_name_ = std::string("native-v2-p2-exp-") + arch_tag + "-" +
                     std::to_string(C) + "x" + std::to_string(E) + "b" + std::to_string(B);
 }
 
+void NativeAniResV2Backend::allocate_int8_weights() {
+    const int C = static_cast<int>(model_.width());
+    const int E = static_cast<int>(model_.expand());
+    const size_t w0_i32 = 9 * static_cast<size_t>(E) * (C / 4);
+    const size_t w1_i32 = 9 * static_cast<size_t>(C) * (E / 4);
+    const size_t align = 256;
+    const size_t q_bytes = ((blocks_.size() * (w0_i32 + w1_i32) * sizeof(int32_t) + align - 1) / align) * align;
+    const size_t sc_bytes = blocks_.size() * static_cast<size_t>(E + C) * sizeof(float);
+
+    cuda_check(cudaMalloc(&d_int8_weights_, q_bytes + sc_bytes), "cudaMalloc v2 int8 weights");
+    int32_t* qp = static_cast<int32_t*>(d_int8_weights_);
+    float* sp = reinterpret_cast<float*>(static_cast<uint8_t*>(d_int8_weights_) + q_bytes);
+
+    cudaStream_t init_stream = nullptr;
+    cuda_check(cudaStreamCreate(&init_stream), "cudaStreamCreate v2 int8 init");
+    for (auto& blk : blocks_) {
+        blk.w0_i8 = qp; qp += w0_i32;
+        blk.w0_i8_sc = sp; sp += E;
+        launch_quantize_weights_int8(blk.w0, blk.w0_i8, blk.w0_i8_sc, 9, C, E, init_stream);
+
+        blk.w1_i8 = qp; qp += w1_i32;
+        blk.w1_i8_sc = sp; sp += C;
+        launch_quantize_weights_int8(blk.w1, blk.w1_i8, blk.w1_i8_sc, 9, E, C, init_stream);
+    }
+    cuda_check(cudaStreamSynchronize(init_stream), "v2 int8 weight quantization sync");
+    cudaStreamDestroy(init_stream);
+}
+
 NativeAniResV2Backend::~NativeAniResV2Backend() {
+    if (d_int8_weights_) cudaFree(d_int8_weights_);
     if (d_weights_) cudaFree(d_weights_);
     if (d_feat_a_) cudaFree(d_feat_a_);
     if (d_feat_b_) cudaFree(d_feat_b_);
@@ -1379,8 +1443,523 @@ void NativeAniResV2Backend::ensure_workspace(int cw, int ch, int out_c_pad) {
 
 namespace {
 
+// ---------------------------------------------------------------------------
+// SIMT FP16-storage / FP32-accumulation ASR2 kernels (Pascal SM61 & GTX 16 SM75)
+// ---------------------------------------------------------------------------
+template <bool FROM_SURFACE>
+__global__ void p2_stem_simt_fp32_kernel(
+    const __half* __restrict__ in_nchw,
+    FrameDesc in_surf,
+    int in_w, int in_h,
+    const __half* __restrict__ w_kio,  // [9, 16, C]
+    const __half* __restrict__ bias,   // [C]
+    __half* __restrict__ out_nhwc,
+    int cw, int ch, int C
+) {
+    constexpr int TW = 8, TH = 8;
+    const int bx = blockIdx.x * TW;
+    const int by = blockIdx.y * TH;
+    const int oc_base = blockIdx.z * 32;
+    const int tid = threadIdx.x;  // 128 threads: 2 threads per pixel, 16 ch/thread
+    __shared__ __half s_in[TH + 2][TW + 2][16];
+
+    for (int idx = tid; idx < (TH + 2) * (TW + 2); idx += blockDim.x) {
+        int sy = idx / (TW + 2);
+        int sx = idx % (TW + 2);
+        int gy = by + sy - 1;
+        int gx = bx + sx - 1;
+        __half* dst = s_in[sy][sx];
+        if (gx < 0 || gx >= cw || gy < 0 || gy >= ch) {
+            #pragma unroll
+            for (int c = 0; c < 16; ++c) dst[c] = __float2half(0.0f);
+        } else {
+            #pragma unroll
+            for (int py = 0; py < 2; ++py) {
+                int y = gy * 2 + py;
+                #pragma unroll
+                for (int px = 0; px < 2; ++px) {
+                    int x = gx * 2 + px;
+                    int ph = py * 2 + px;
+                    if (x < in_w && y < in_h) {
+                        if constexpr (FROM_SURFACE) {
+                            float r, g, b;
+                            sample_surface_rgb_v2(in_surf, x, y, r, g, b);
+                            dst[ph] = __float2half(r);
+                            dst[4 + ph] = __float2half(g);
+                            dst[8 + ph] = __float2half(b);
+                        } else {
+                            size_t pl = static_cast<size_t>(in_h) * in_w;
+                            size_t oi = static_cast<size_t>(y) * in_w + x;
+                            dst[ph] = __ldg(&in_nchw[oi]);
+                            dst[4 + ph] = __ldg(&in_nchw[pl + oi]);
+                            dst[8 + ph] = __ldg(&in_nchw[2 * pl + oi]);
+                        }
+                    } else {
+                        dst[ph] = __float2half(0.0f);
+                        dst[4 + ph] = __float2half(0.0f);
+                        dst[8 + ph] = __float2half(0.0f);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int c = 12; c < 16; ++c) dst[c] = __float2half(0.0f);
+        }
+    }
+    __syncthreads();
+
+    const int px = tid >> 1;
+    const int half_g = tid & 1;
+    const int ly = px / TW;
+    const int lx = px % TW;
+    const int gx = bx + lx;
+    const int gy = by + ly;
+    if (gx >= cw || gy >= ch) return;
+
+    const int oc_off = oc_base + half_g * 16;
+    float acc[16];
+    #pragma unroll
+    for (int o = 0; o < 16; ++o) acc[o] = (oc_off + o < C) ? __half2float(__ldg(&bias[oc_off + o])) : 0.0f;
+
+    for (int ky = 0; ky < 3; ++ky) {
+        for (int kx = 0; kx < 3; ++kx) {
+            const __half* src = s_in[ly + ky][lx + kx];
+            const __half* wk = w_kio + (ky * 3 + kx) * 16 * C;
+            #pragma unroll
+            for (int ic = 0; ic < 12; ++ic) {
+                float a = __half2float(src[ic]);
+                const __half* wr = wk + ic * C + oc_off;
+                #pragma unroll
+                for (int o = 0; o < 16; ++o) {
+                    if (oc_off + o < C) acc[o] = fmaf(a, __half2float(__ldg(&wr[o])), acc[o]);
+                }
+            }
+        }
+    }
+    __half* dst = out_nhwc + (static_cast<size_t>(gy) * cw + gx) * C + oc_off;
+    #pragma unroll
+    for (int o = 0; o < 16; ++o) {
+        if (oc_off + o < C) dst[o] = __float2half(acc[o] > 0.0f ? acc[o] : 0.0f);
+    }
+}
+
+template <bool ACT_RELU>
+__global__ void conv3x3_simt_fp32_nhwc_kernel(
+    const __half* __restrict__ in_nhwc,
+    const __half* __restrict__ w_kio,
+    const __half* __restrict__ bias,
+    const __half* __restrict__ res_nhwc,
+    __half* __restrict__ out_nhwc,
+    int cw, int ch, int C_in, int C_out
+) {
+    // Shared-memory tiled + 4x4 register-blocked implicit-GEMM.
+    // Tile: 8x16 = 128 px/CTA, BN=32, BK=16, 256 threads (32 px-groups x 8 ch-groups).
+    constexpr int TW = 16, TH = 8, IN_W = TW + 2, IN_H = TH + 2;
+    constexpr int BN = 32, BK = 16;
+    __shared__ alignas(16) __half s_in[IN_H][IN_W][BK];  // 5,760 B
+    __shared__ alignas(16) __half s_w[BK][BN];           // 1,024 B
+
+    const int bx = blockIdx.x * TW;
+    const int by = blockIdx.y * TH;
+    const int oc_base = blockIdx.z * BN;
+    const int tid = threadIdx.x;
+    const int pg = tid >> 3;   // 0..31 -> 4 pixels each (128 px)
+    const int cg = tid & 7;    // 0..7  -> 4 output channels each (32 ch)
+    const int p0 = pg * 4;
+    const int oc0 = cg * 4;
+
+    int lx[4], ly[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int p = p0 + i;
+        ly[i] = p / TW;
+        lx[i] = p % TW;
+    }
+
+    float acc[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int o = 0; o < 4; ++o) {
+            int goc = oc_base + oc0 + o;
+            acc[i][o] = (goc < C_out) ? __half2float(__ldg(&bias[goc])) : 0.0f;
+        }
+    }
+
+    const uint4 zero4 = make_uint4(0, 0, 0, 0);
+    for (int ic_base = 0; ic_base < C_in; ic_base += BK) {
+        // Cooperatively load [10][18][16] FP16 tile via uint4 (8 halves each).
+        for (int idx = tid; idx < IN_H * IN_W * 2; idx += 256) {
+            int pix = idx >> 1;
+            int c8 = (idx & 1) << 3;
+            int sy = pix / IN_W;
+            int sx = pix % IN_W;
+            int gy = by + sy - 1;
+            int gx = bx + sx - 1;
+            if (gx >= 0 && gx < cw && gy >= 0 && gy < ch && (ic_base + c8) < C_in) {
+                *reinterpret_cast<uint4*>(&s_in[sy][sx][c8]) =
+                    *reinterpret_cast<const uint4*>(in_nhwc + (static_cast<size_t>(gy) * cw + gx) * C_in + ic_base + c8);
+            } else {
+                *reinterpret_cast<uint4*>(&s_in[sy][sx][c8]) = zero4;
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int ky = 0; ky < 3; ++ky) {
+            #pragma unroll
+            for (int kx = 0; kx < 3; ++kx) {
+                // Load s_w[16][32] = 64 uint4 vectors once per CTA for this tap.
+                if (tid < 64) {
+                    int r = tid >> 2;
+                    int c8 = (tid & 3) << 3;
+                    int gic = ic_base + r;
+                    int goc = oc_base + c8;
+                    if (gic < C_in && goc < C_out) {
+                        *reinterpret_cast<uint4*>(&s_w[r][c8]) =
+                            *reinterpret_cast<const uint4*>(w_kio + ((ky * 3 + kx) * C_in + gic) * C_out + goc);
+                    } else {
+                        *reinterpret_cast<uint4*>(&s_w[r][c8]) = zero4;
+                    }
+                }
+                __syncthreads();
+
+                #pragma unroll
+                for (int k = 0; k < BK; ++k) {
+                    float wv[4];
+                    #pragma unroll
+                    for (int o = 0; o < 4; ++o) wv[o] = __half2float(s_w[k][oc0 + o]);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        float av = __half2float(s_in[ly[i] + ky][lx[i] + kx][k]);
+                        #pragma unroll
+                        for (int o = 0; o < 4; ++o) acc[i][o] = fmaf(av, wv[o], acc[i][o]);
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int gx = bx + lx[i];
+        int gy = by + ly[i];
+        if (gx >= cw || gy >= ch) continue;
+        size_t oi = (static_cast<size_t>(gy) * cw + gx) * C_out + oc_base + oc0;
+        #pragma unroll
+        for (int o = 0; o < 4; ++o) {
+            if (oc_base + oc0 + o < C_out) {
+                float v = acc[i][o];
+                if (res_nhwc != nullptr) v += __half2float(__ldg(&res_nhwc[oi + o]));
+                if constexpr (ACT_RELU) v = (v > 0.0f) ? v : 0.0f;
+                out_nhwc[oi + o] = __float2half(v);
+            }
+        }
+    }
+}
+
+__global__ void gate_1x1_res_simt_fp32_kernel(
+    const __half* __restrict__ x_nhwc,
+    const __half* __restrict__ r_nhwc,
+    const __half* __restrict__ wg_io,
+    const __half* __restrict__ bg,
+    GateKind gate_kind,
+    __half* __restrict__ out_nhwc,
+    int total_px, int C
+) {
+    // Shared-memory tiled 4x4 register-blocked 1x1 gate GEMM (zero local-memory spill).
+    // Tile: BM=32 px, BN=32 ch, BK=32, 256 threads (8 px-groups x 8 ch-groups).
+    constexpr int BM = 32, BN = 32, BK = 32;
+    __shared__ alignas(16) __half s_r[BM][BK];  // 2,048 B
+    __shared__ alignas(16) __half s_w[BK][BN];  // 2,048 B
+
+    const int p_base = blockIdx.x * BM;
+    const int oc_base = blockIdx.y * BN;
+    const int tid = threadIdx.x;
+    const int pg = tid >> 3;  // 0..31 -> wait: 256 / 8 = 32, so 1 px? Use pg=tid>>3 (0..31) x cg=tid&7 (0..7)
+    const int oc0 = (tid & 7) * 4;
+    const int gp = p_base + pg;
+
+    float acc[4];
+    #pragma unroll
+    for (int o = 0; o < 4; ++o) {
+        int goc = oc_base + oc0 + o;
+        acc[o] = (goc < C) ? __half2float(__ldg(&bg[goc])) : 0.0f;
+    }
+
+    const uint4 zero4 = make_uint4(0, 0, 0, 0);
+    for (int ic_base = 0; ic_base < C; ic_base += BK) {
+        // Load s_r[32][32] = 128 uint4 vectors + s_w[32][32] = 128 uint4 vectors = 256 threads!
+        if (tid < 128) {
+            int r = tid >> 2;
+            int c8 = (tid & 3) << 3;
+            int rp = p_base + r;
+            if (rp < total_px && (ic_base + c8) < C) {
+                *reinterpret_cast<uint4*>(&s_r[r][c8]) =
+                    *reinterpret_cast<const uint4*>(r_nhwc + static_cast<size_t>(rp) * C + ic_base + c8);
+            } else {
+                *reinterpret_cast<uint4*>(&s_r[r][c8]) = zero4;
+            }
+        } else {
+            int wtid = tid - 128;
+            int r = wtid >> 2;
+            int c8 = (wtid & 3) << 3;
+            int gic = ic_base + r;
+            int goc = oc_base + c8;
+            if (gic < C && goc < C) {
+                *reinterpret_cast<uint4*>(&s_w[r][c8]) =
+                    *reinterpret_cast<const uint4*>(wg_io + static_cast<size_t>(gic) * C + goc);
+            } else {
+                *reinterpret_cast<uint4*>(&s_w[r][c8]) = zero4;
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            float rv = __half2float(s_r[pg][k]);
+            #pragma unroll
+            for (int o = 0; o < 4; ++o) {
+                acc[o] = fmaf(rv, __half2float(s_w[k][oc0 + o]), acc[o]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (gp >= total_px) return;
+    const size_t off = static_cast<size_t>(gp) * C + oc_base + oc0;
+    #pragma unroll
+    for (int o = 0; o < 4; ++o) {
+        if (oc_base + oc0 + o < C) {
+            float g = acc[o];
+            if (gate_kind == GateKind::Tanh) g = 0.5f * tanhf(g);
+            float xv = __half2float(__ldg(&x_nhwc[off + o]));
+            float rv = __half2float(__ldg(&r_nhwc[off + o]));
+            out_nhwc[off + o] = __float2half((xv + rv) * (1.0f + g));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mixed-Precision DP4A INT8 ASR2 3x3 conv (shared-memory tiled + 4x4 reg blocked)
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ int8_t v2_clamp_i8_sym(float v) {
+    int q = __float2int_rn(v);
+    return static_cast<int8_t>(max(-127, min(127, q)));
+}
+
+__device__ __forceinline__ int32_t v2_dp4a_i8(int32_t a4, int32_t b4, int32_t c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a4, b4, c);
+#else
+    const int8_t* a = reinterpret_cast<const int8_t*>(&a4);
+    const int8_t* b = reinterpret_cast<const int8_t*>(&b4);
+    return c + int32_t(a[0]) * int32_t(b[0]) + int32_t(a[1]) * int32_t(b[1])
+             + int32_t(a[2]) * int32_t(b[2]) + int32_t(a[3]) * int32_t(b[3]);
+#endif
+}
+
+template <bool ACT_RELU>
+__global__ void conv3x3_dp4a_int8_nhwc_kernel(
+    const __half* __restrict__ in_nhwc,
+    const int32_t* __restrict__ w_i8_koi4,  // [9, C_out, C_in/4]
+    const float* __restrict__ w_scale,      // [C_out]
+    const __half* __restrict__ bias,        // [C_out]
+    const __half* __restrict__ res_nhwc,
+    __half* __restrict__ out_nhwc,
+    int cw, int ch, int C_in, int C_out
+) {
+    // Tile: 8x16 = 128 px/CTA, BN=32, BK=32 (BK4=8 int32_t), 256 threads (32 px-groups x 8 ch-groups).
+    constexpr int TW = 16, TH = 8, IN_W = TW + 2, IN_H = TH + 2, IN_PX = IN_W * IN_H;
+    constexpr int BN = 32, BK = 32, BK4 = BK / 4;
+    __shared__ float s_act_sc[IN_PX];              // 720 B
+    __shared__ float s_act_inv[IN_PX];             // 720 B
+    __shared__ int32_t s_in_q[IN_H][IN_W][BK4];    // 5,760 B
+    __shared__ int32_t s_w_q[BN][BK4];             // 1,024 B
+
+    const int bx = blockIdx.x * TW;
+    const int by = blockIdx.y * TH;
+    const int oc_base = blockIdx.z * BN;
+    const int tid = threadIdx.x;
+    const int C_in4 = C_in >> 2;
+    const int pg = tid >> 3;   // 0..31 -> 4 pixels each
+    const int cg = tid & 7;    // 0..7  -> 4 output channels each
+    const int p0 = pg * 4;
+    const int oc0 = cg * 4;
+
+    int lx[4], ly[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int p = p0 + i;
+        ly[i] = p / TW;
+        lx[i] = p % TW;
+    }
+
+    // Pass 1: compute exact per-pixel amax & symmetric INT8 scale once across full C_in.
+    if (tid < IN_PX) {
+        const int sy = tid / IN_W;
+        const int sx = tid % IN_W;
+        const int gy = by + sy - 1;
+        const int gx = bx + sx - 1;
+        if (gx >= 0 && gx < cw && gy >= 0 && gy < ch) {
+            const uint4* src4 = reinterpret_cast<const uint4*>(in_nhwc + (static_cast<size_t>(gy) * cw + gx) * C_in);
+            const int n_vec = C_in >> 3;
+            float amax = 0.0f;
+            for (int v = 0; v < n_vec; ++v) {
+                uint4 raw = __ldg(&src4[v]);
+                const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 f = __half22float2(h2[j]);
+                    amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+                }
+            }
+            s_act_sc[tid] = amax / 127.0f;
+            s_act_inv[tid] = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;
+        } else {
+            s_act_sc[tid] = 0.0f;
+            s_act_inv[tid] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    float acc_f[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int o = 0; o < 4; ++o)
+            acc_f[i][o] = 0.0f;
+
+    // Pass 2: iterate BK=32 channel slices with shared-memory quantized tiles + 4x4 __dp4a blocking.
+    for (int ic_base = 0; ic_base < C_in; ic_base += BK) {
+        const int g_base = ic_base >> 2;
+        const int rem_g = min(BK4, C_in4 - g_base);
+        // Quantize [10][18][8] int32_t cooperatively (1 thread per pixel).
+        if (tid < IN_PX) {
+            const int sy = tid / IN_W;
+            const int sx = tid % IN_W;
+            const float inv_sc = s_act_inv[tid];
+            if (inv_sc > 0.0f) {
+                const int gy = by + sy - 1;
+                const int gx = bx + sx - 1;
+                const __half* src = in_nhwc + (static_cast<size_t>(gy) * cw + gx) * C_in + ic_base;
+                for (int g = 0; g < BK4; ++g) {
+                    if (g < rem_g) {
+                        const int c0 = g << 2;
+                        uint32_t p = 0;
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            uint8_t b = static_cast<uint8_t>(v2_clamp_i8_sym(__half2float(__ldg(&src[c0 + j])) * inv_sc));
+                            p |= (static_cast<uint32_t>(b) << (j * 8));
+                        }
+                        s_in_q[sy][sx][g] = static_cast<int32_t>(p);
+                    } else {
+                        s_in_q[sy][sx][g] = 0;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int g = 0; g < BK4; ++g) s_in_q[sy][sx][g] = 0;
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int ky = 0; ky < 3; ++ky) {
+            #pragma unroll
+            for (int kx = 0; kx < 3; ++kx) {
+                // Load s_w_q[32][8] = 256 int32_t words (1 word per thread!).
+                const int wo = tid >> 3;
+                const int wg = tid & 7;
+                const int goc = oc_base + wo;
+                if (goc < C_out && wg < rem_g) {
+                    s_w_q[wo][wg] = __ldg(&w_i8_koi4[((ky * 3 + kx) * C_out + goc) * C_in4 + g_base + wg]);
+                } else {
+                    s_w_q[wo][wg] = 0;
+                }
+                __syncthreads();
+
+                int32_t tap[4][4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int o = 0; o < 4; ++o)
+                        tap[i][o] = 0;
+
+                #pragma unroll
+                for (int g = 0; g < BK4; ++g) {
+                    int32_t wv[4];
+                    #pragma unroll
+                    for (int o = 0; o < 4; ++o) wv[o] = s_w_q[oc0 + o][g];
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        int32_t av = s_in_q[ly[i] + ky][lx[i] + kx][g];
+                        #pragma unroll
+                        for (int o = 0; o < 4; ++o) tap[i][o] = v2_dp4a_i8(av, wv[o], tap[i][o]);
+                    }
+                }
+
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float a_sc = s_act_sc[(ly[i] + ky) * IN_W + (lx[i] + kx)];
+                    if (a_sc > 0.0f) {
+                        #pragma unroll
+                        for (int o = 0; o < 4; ++o) {
+                            acc_f[i][o] = fmaf(static_cast<float>(tap[i][o]), a_sc, acc_f[i][o]);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    float ws[4], bs[4];
+    #pragma unroll
+    for (int o = 0; o < 4; ++o) {
+        int goc = oc_base + oc0 + o;
+        ws[o] = (goc < C_out) ? __ldg(&w_scale[goc]) : 0.0f;
+        bs[o] = (goc < C_out) ? __half2float(__ldg(&bias[goc])) : 0.0f;
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int gx = bx + lx[i];
+        int gy = by + ly[i];
+        if (gx >= cw || gy >= ch) continue;
+        size_t oi = (static_cast<size_t>(gy) * cw + gx) * C_out + oc_base + oc0;
+        #pragma unroll
+        for (int o = 0; o < 4; ++o) {
+            if (oc_base + oc0 + o < C_out) {
+                float v = fmaf(acc_f[i][o], ws[o], bs[o]);
+                if (res_nhwc != nullptr) v += __half2float(__ldg(&res_nhwc[oi + o]));
+                if constexpr (ACT_RELU) v = (v > 0.0f) ? v : 0.0f;
+                out_nhwc[oi + o] = __float2half(v);
+            }
+        }
+    }
+}
+
+static bool v2_use_simt(const GpuInfo& info, KernelVariant active_kernel) {
+    static const bool env_force = []() {
+        const char* v = std::getenv("ANIRES_FORCE_SIMT");
+        return v && v[0] == '1';
+    }();
+    return active_kernel == KernelVariant::SimtFp32 || !info.has_tensor_cores || env_force;
+}
+
+static bool v2_use_dp4a(const GpuInfo& info, KernelVariant active_kernel, Precision precision) {
+    static const bool env_force = []() {
+        const char* v = std::getenv("ANIRES_FORCE_DP4A");
+        return v && v[0] == '1';
+    }();
+    return info.has_dp4a && (active_kernel == KernelVariant::Dp4aInt8 || precision == Precision::INT8 || env_force);
+}
+
 void launch_v2_body_and_head(
     const GpuInfo& gpu_info,
+    KernelVariant active_kernel,
+    Precision precision,
     const std::vector<V2BlockWeights>& blocks,
     GateKind gate_kind,
     const __half* w_head,
@@ -1393,7 +1972,64 @@ void launch_v2_body_and_head(
     cudaStream_t stream
 ) {
     const int total_px = cw * ch;
-    if (gpu_info.cc_major >= 8) {
+    if (v2_use_dp4a(gpu_info, active_kernel, precision)) {
+        const dim3 grid_e((cw + 15) / 16, (ch + 7) / 8, (E + 31) / 32);
+        const dim3 grid_c((cw + 15) / 16, (ch + 7) / 8, (C + 31) / 32);
+        const dim3 grid_h((cw + 15) / 16, (ch + 7) / 8, (out_c_pad + 31) / 32);
+        const dim3 grid_g((total_px + 31) / 32, (C + 31) / 32);
+        __half* cur = d_feat_a;
+        __half* nxt = d_feat_b;
+        for (const auto& blk : blocks) {
+            conv3x3_dp4a_int8_nhwc_kernel<true><<<grid_e, 256, 0, stream>>>(
+                cur, blk.w0_i8, blk.w0_i8_sc, blk.b0, nullptr, d_exp, cw, ch, C, E
+            );
+            if (gate_kind == GateKind::None || blk.wg == nullptr) {
+                conv3x3_dp4a_int8_nhwc_kernel<false><<<grid_c, 256, 0, stream>>>(
+                    d_exp, blk.w1_i8, blk.w1_i8_sc, blk.b1, cur, nxt, cw, ch, E, C
+                );
+                std::swap(cur, nxt);
+            } else {
+                conv3x3_dp4a_int8_nhwc_kernel<false><<<grid_c, 256, 0, stream>>>(
+                    d_exp, blk.w1_i8, blk.w1_i8_sc, blk.b1, nullptr, nxt, cw, ch, E, C
+                );
+                gate_1x1_res_simt_fp32_kernel<<<grid_g, 256, 0, stream>>>(
+                    cur, nxt, blk.wg, blk.bg, gate_kind, cur, total_px, C
+                );
+            }
+        }
+        // Keep head in FP16-storage/FP32-acc for restoration fidelity.
+        conv3x3_simt_fp32_nhwc_kernel<false><<<grid_h, 256, 0, stream>>>(
+            cur, w_head, b_head, nullptr, d_head, cw, ch, C, out_c_pad
+        );
+    } else if (v2_use_simt(gpu_info, active_kernel)) {
+        const dim3 grid_e((cw + 15) / 16, (ch + 7) / 8, (E + 31) / 32);
+        const dim3 grid_c((cw + 15) / 16, (ch + 7) / 8, (C + 31) / 32);
+        const dim3 grid_h((cw + 15) / 16, (ch + 7) / 8, (out_c_pad + 31) / 32);
+        const dim3 grid_g((total_px + 31) / 32, (C + 31) / 32);
+        __half* cur = d_feat_a;
+        __half* nxt = d_feat_b;
+        for (const auto& blk : blocks) {
+            conv3x3_simt_fp32_nhwc_kernel<true><<<grid_e, 256, 0, stream>>>(
+                cur, blk.w0, blk.b0, nullptr, d_exp, cw, ch, C, E
+            );
+            if (gate_kind == GateKind::None || blk.wg == nullptr) {
+                conv3x3_simt_fp32_nhwc_kernel<false><<<grid_c, 256, 0, stream>>>(
+                    d_exp, blk.w1, blk.b1, cur, nxt, cw, ch, E, C
+                );
+                std::swap(cur, nxt);
+            } else {
+                conv3x3_simt_fp32_nhwc_kernel<false><<<grid_c, 256, 0, stream>>>(
+                    d_exp, blk.w1, blk.b1, nullptr, nxt, cw, ch, E, C
+                );
+                gate_1x1_res_simt_fp32_kernel<<<grid_g, 256, 0, stream>>>(
+                    cur, nxt, blk.wg, blk.bg, gate_kind, cur, total_px, C
+                );
+            }
+        }
+        conv3x3_simt_fp32_nhwc_kernel<false><<<grid_h, 256, 0, stream>>>(
+            cur, w_head, b_head, nullptr, d_head, cw, ch, C, out_c_pad
+        );
+    } else if (gpu_info.cc_major >= 8) {
         constexpr size_t conv_smem = 23616;  // 10*18*40*2 + 2*32*72*2
         constexpr size_t gate_smem = 29696;  // 2*128*40*2 + 2*32*72*2
         const int gx = (cw + 15) / 16;
@@ -1479,7 +2115,14 @@ void NativeAniResV2Backend::infer_rgb_fp16(
     ensure_workspace(cw, ch, out_c_pad_);
 
     FrameDesc dummy{};
-    if (gpu_info_.cc_major >= 8) {
+    const bool use_fp32_stem = v2_use_simt(gpu_info_, active_kernel_) ||
+                               v2_use_dp4a(gpu_info_, active_kernel_, precision_);
+    if (use_fp32_stem) {
+        dim3 stem_grid((cw + 7) / 8, (ch + 7) / 8, (C + 31) / 32);
+        p2_stem_simt_fp32_kernel<false><<<stem_grid, 128, 0, stream>>>(
+            in_nchw, dummy, width, height, w_stem_, b_stem_, d_feat_a_, cw, ch, C
+        );
+    } else if (gpu_info_.cc_major >= 8) {
         dim3 stem_grid((cw + 15) / 16, (ch + 7) / 8, (C + 63) / 64);
         p2_stem_mma_sm80_kernel<false><<<stem_grid, 128, 0, stream>>>(
             in_nchw, dummy, width, height, w_stem_, b_stem_, d_feat_a_, cw, ch, C
@@ -1492,7 +2135,7 @@ void NativeAniResV2Backend::infer_rgb_fp16(
     }
 
     launch_v2_body_and_head(
-        gpu_info_, blocks_, model_.gate_kind(), w_head_, b_head_,
+        gpu_info_, active_kernel_, precision_, blocks_, model_.gate_kind(), w_head_, b_head_,
         d_feat_a_, d_feat_b_, d_exp_, d_head_, cw, ch, C, E, out_c_pad_, stream
     );
 
@@ -1513,7 +2156,14 @@ void NativeAniResV2Backend::infer_surface(
     const int ch = (in.height + 1) / 2;
     ensure_workspace(cw, ch, out_c_pad_);
 
-    if (gpu_info_.cc_major >= 8) {
+    const bool use_fp32_stem = v2_use_simt(gpu_info_, active_kernel_) ||
+                               v2_use_dp4a(gpu_info_, active_kernel_, precision_);
+    if (use_fp32_stem) {
+        dim3 stem_grid((cw + 7) / 8, (ch + 7) / 8, (C + 31) / 32);
+        p2_stem_simt_fp32_kernel<true><<<stem_grid, 128, 0, stream>>>(
+            nullptr, in, in.width, in.height, w_stem_, b_stem_, d_feat_a_, cw, ch, C
+        );
+    } else if (gpu_info_.cc_major >= 8) {
         dim3 stem_grid((cw + 15) / 16, (ch + 7) / 8, (C + 63) / 64);
         p2_stem_mma_sm80_kernel<true><<<stem_grid, 128, 0, stream>>>(
             nullptr, in, in.width, in.height, w_stem_, b_stem_, d_feat_a_, cw, ch, C
@@ -1526,7 +2176,7 @@ void NativeAniResV2Backend::infer_surface(
     }
 
     launch_v2_body_and_head(
-        gpu_info_, blocks_, model_.gate_kind(), w_head_, b_head_,
+        gpu_info_, active_kernel_, precision_, blocks_, model_.gate_kind(), w_head_, b_head_,
         d_feat_a_, d_feat_b_, d_exp_, d_head_, cw, ch, C, E, out_c_pad_, stream
     );
 

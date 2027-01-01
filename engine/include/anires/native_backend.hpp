@@ -30,6 +30,13 @@ struct BlockWeights {
     float* w2_sc = nullptr;
     uint8_t* wg_fp8 = nullptr;
     float* wg_sc = nullptr;
+
+    int32_t* w0_i8 = nullptr;
+    float* w0_i8_sc = nullptr;
+    int32_t* w1_i8 = nullptr;
+    float* w1_i8_sc = nullptr;
+    int32_t* w2_i8 = nullptr;
+    float* w2_i8_sc = nullptr;
 };
 
 class NativeAniResBackend final : public ModelBackend {
@@ -78,6 +85,7 @@ public:
 private:
     void ensure_workspace(int buf_w, int buf_h);
     void allocate_fp8_weights();
+    void allocate_int8_weights();
     void apply_l2_persistence(cudaStream_t stream);
     void reset_l2_persistence(cudaStream_t stream);
     void release_graph();
@@ -98,6 +106,7 @@ private:
     bool mega_block_;
     void* d_weights_ = nullptr;
     void* d_fp8_weights_ = nullptr;
+    void* d_int8_weights_ = nullptr;
     const __half* d_stem_w_ = nullptr;
     const __half* d_stem_b_ = nullptr;
     std::vector<BlockWeights> blocks_;

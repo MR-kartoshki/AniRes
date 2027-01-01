@@ -1,20 +1,40 @@
 #include "anires/server.hpp"
 
-#include <arpa/inet.h>
 #include <atomic>
+#include <cctype>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <cuda_runtime.h>
-#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
-#include <netinet/in.h>
 #include <sstream>
 #include <stdexcept>
+#include <string>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+using socket_t = SOCKET;
+constexpr socket_t INVALID_SOCK = INVALID_SOCKET;
+inline void close_socket(socket_t s) { closesocket(s); }
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
-#include <sys/wait.h>
-#include <thread>
 #include <unistd.h>
+using socket_t = int;
+constexpr socket_t INVALID_SOCK = -1;
+inline void close_socket(socket_t s) { close(s); }
+#endif
 
 #include "anires/gpu_arch.hpp"
 #include "anires/video_pipeline.hpp"
@@ -23,15 +43,29 @@ namespace anires {
 
 namespace {
 
+#ifdef _WIN32
+struct WsaGuard {
+    bool ok = false;
+    WsaGuard() {
+        WSADATA wsa{};
+        ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    }
+    ~WsaGuard() {
+        if (ok) WSACleanup();
+    }
+};
+#endif
+
 std::atomic<bool> g_stop{false};
+std::atomic<uint64_t> g_req_counter{0};
 
 void handle_sig(int) { g_stop.store(true); }
 
-std::string read_headers(int fd, std::string& leftover) {
+std::string read_headers(socket_t fd, std::string& leftover) {
     std::string buf;
     char tmp[4096];
     while (buf.find("\r\n\r\n") == std::string::npos && buf.size() < 65536) {
-        ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+        auto n = recv(fd, tmp, static_cast<int>(sizeof(tmp)), 0);
         if (n <= 0) break;
         buf.append(tmp, static_cast<size_t>(n));
     }
@@ -43,7 +77,7 @@ std::string read_headers(int fd, std::string& leftover) {
 
 int64_t parse_content_length(const std::string& hdr) {
     std::string lower = hdr;
-    for (auto& c : lower) c = static_cast<char>(std::tolower(c));
+    for (auto& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     auto pos = lower.find("content-length:");
     if (pos == std::string::npos) return -1;
     pos += 15;
@@ -51,10 +85,10 @@ int64_t parse_content_length(const std::string& hdr) {
     return std::stoll(lower.substr(pos));
 }
 
-bool send_all(int fd, const void* data, size_t len) {
-    const auto* p = static_cast<const uint8_t*>(data);
+bool send_all(socket_t fd, const void* data, size_t len) {
+    const auto* p = static_cast<const char*>(data);
     while (len > 0) {
-        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
+        auto n = send(fd, p, static_cast<int>(std::min<size_t>(len, 1 << 20)), MSG_NOSIGNAL);
         if (n <= 0) return false;
         p += n;
         len -= static_cast<size_t>(n);
@@ -62,11 +96,11 @@ bool send_all(int fd, const void* data, size_t len) {
     return true;
 }
 
-void handle_client(int client_fd, ModelBackend& backend, const ServerOptions& opts) {
+void handle_client(socket_t client_fd, ModelBackend& backend, const ServerOptions& opts) {
     std::string leftover;
     std::string hdr = read_headers(client_fd, leftover);
     if (hdr.empty()) {
-        close(client_fd);
+        close_socket(client_fd);
         return;
     }
 
@@ -92,30 +126,28 @@ void handle_client(int client_fd, ModelBackend& backend, const ServerOptions& op
              << b.size() << "\r\nConnection: close\r\n\r\n" << b;
         std::string r = resp.str();
         send_all(client_fd, r.data(), r.size());
-        close(client_fd);
+        close_socket(client_fd);
         return;
     }
 
     if (req_line.rfind("POST /v1/upscale", 0) == 0) {
         const int64_t content_len = parse_content_length(hdr);
-        // Save incoming body to a temporary unlinked-friendly path so FFmpeg can probe cleanly.
-        char in_tmpl[] = "/tmp/anires-req-in-XXXXXX.mkv";
-        char out_tmpl[] = "/tmp/anires-req-out-XXXXXX.ts";
-        int in_fd = mkstemps(in_tmpl, 4);
-        int out_fd = mkstemps(out_tmpl, 3);
-        if (in_fd < 0 || out_fd < 0) {
-            if (in_fd >= 0) close(in_fd);
-            if (out_fd >= 0) close(out_fd);
+        const uint64_t req_id = ++g_req_counter;
+        const auto tmp_dir = std::filesystem::temp_directory_path();
+        const auto in_path = (tmp_dir / ("anires-req-in-" + std::to_string(req_id) + ".mkv")).string();
+        const auto out_path = (tmp_dir / ("anires-req-out-" + std::to_string(req_id) + ".ts")).string();
+
+        std::ofstream in_file(in_path, std::ios::binary | std::ios::trunc);
+        if (!in_file) {
             const char* err = "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n";
             send_all(client_fd, err, std::strlen(err));
-            close(client_fd);
+            close_socket(client_fd);
             return;
         }
-        close(out_fd);
 
         int64_t received = 0;
         if (!leftover.empty()) {
-            write(in_fd, leftover.data(), leftover.size());
+            in_file.write(leftover.data(), static_cast<std::streamsize>(leftover.size()));
             received += static_cast<int64_t>(leftover.size());
         }
         char buf[65536];
@@ -124,17 +156,17 @@ void handle_client(int client_fd, ModelBackend& backend, const ServerOptions& op
             if (content_len >= 0 && content_len - received < static_cast<int64_t>(to_read)) {
                 to_read = static_cast<size_t>(content_len - received);
             }
-            ssize_t n = recv(client_fd, buf, to_read, 0);
+            auto n = recv(client_fd, buf, static_cast<int>(to_read), 0);
             if (n <= 0) break;
-            write(in_fd, buf, static_cast<size_t>(n));
+            in_file.write(buf, static_cast<std::streamsize>(n));
             received += n;
         }
-        close(in_fd);
+        in_file.close();
 
         try {
             PipelineOptions popts;
-            popts.input_path = in_tmpl;
-            popts.output_path = out_tmpl;
+            popts.input_path = in_path;
+            popts.output_path = out_path;
             popts.output_format = "mpegts";
             popts.codec = opts.codec;
             popts.cq = opts.cq;
@@ -143,10 +175,10 @@ void handle_client(int client_fd, ModelBackend& backend, const ServerOptions& op
             popts.copy_audio = true;
             auto stats = run_video_pipeline(backend, popts);
 
-            int rfd = open(out_tmpl, O_RDONLY);
-            if (rfd >= 0) {
-                off_t fsize = lseek(rfd, 0, SEEK_END);
-                lseek(rfd, 0, SEEK_SET);
+            std::ifstream out_file(out_path, std::ios::binary | std::ios::ate);
+            if (out_file) {
+                const auto fsize = static_cast<int64_t>(out_file.tellg());
+                out_file.seekg(0, std::ios::beg);
                 std::ostringstream resp;
                 resp << "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: "
                      << fsize
@@ -155,12 +187,12 @@ void handle_client(int client_fd, ModelBackend& backend, const ServerOptions& op
                      << "\r\nConnection: close\r\n\r\n";
                 std::string r = resp.str();
                 send_all(client_fd, r.data(), r.size());
-                while (true) {
-                    ssize_t n = read(rfd, buf, sizeof(buf));
+                while (out_file) {
+                    out_file.read(buf, static_cast<std::streamsize>(sizeof(buf)));
+                    const auto n = out_file.gcount();
                     if (n <= 0) break;
                     if (!send_all(client_fd, buf, static_cast<size_t>(n))) break;
                 }
-                close(rfd);
             }
         } catch (const std::exception& e) {
             std::string body = std::string("upscale error: ") + e.what() + "\n";
@@ -171,41 +203,46 @@ void handle_client(int client_fd, ModelBackend& backend, const ServerOptions& op
             send_all(client_fd, r.data(), r.size());
         }
 
-        unlink(in_tmpl);
-        unlink(out_tmpl);
-        close(client_fd);
+        std::error_code ec;
+        std::filesystem::remove(in_path, ec);
+        std::filesystem::remove(out_path, ec);
+        close_socket(client_fd);
         return;
     }
 
     const char* nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 10\r\nConnection: close\r\n\r\nnot found\n";
     send_all(client_fd, nf, std::strlen(nf));
-    close(client_fd);
+    close_socket(client_fd);
 }
 
 }  // namespace
 
 void run_worker_server(ModelBackend& backend, const ServerOptions& opts) {
+#ifdef _WIN32
+    WsaGuard wsa;
+    if (!wsa.ok) throw std::runtime_error("WSAStartup() failed");
+#endif
     std::signal(SIGINT, handle_sig);
     std::signal(SIGTERM, handle_sig);
 
-    int srv = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv < 0) throw std::runtime_error("socket() failed");
+    socket_t srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv == INVALID_SOCK) throw std::runtime_error("socket() failed");
     int yes = 1;
-    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<uint16_t>(opts.port));
     if (inet_pton(AF_INET, opts.bind.c_str(), &addr.sin_addr) != 1) {
-        close(srv);
+        close_socket(srv);
         throw std::runtime_error("Invalid bind address: " + opts.bind);
     }
     if (bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        close(srv);
+        close_socket(srv);
         throw std::runtime_error("bind() failed on " + opts.bind + ":" + std::to_string(opts.port));
     }
     if (listen(srv, 16) < 0) {
-        close(srv);
+        close_socket(srv);
         throw std::runtime_error("listen() failed");
     }
 
@@ -219,15 +256,19 @@ void run_worker_server(ModelBackend& backend, const ServerOptions& opts) {
         FD_ZERO(&rfds);
         FD_SET(srv, &rfds);
         timeval tv{0, 250000};
+#ifdef _WIN32
+        int sel = select(0, &rfds, nullptr, nullptr, &tv);
+#else
         int sel = select(srv + 1, &rfds, nullptr, nullptr, &tv);
+#endif
         if (sel <= 0) continue;
         sockaddr_in caddr{};
         socklen_t clen = sizeof(caddr);
-        int cfd = accept(srv, reinterpret_cast<sockaddr*>(&caddr), &clen);
-        if (cfd < 0) continue;
+        socket_t cfd = accept(srv, reinterpret_cast<sockaddr*>(&caddr), &clen);
+        if (cfd == INVALID_SOCK) continue;
         handle_client(cfd, backend, opts);
     }
-    close(srv);
+    close_socket(srv);
 }
 
 }  // namespace anires

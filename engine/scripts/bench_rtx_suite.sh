@@ -78,17 +78,19 @@ GPU_SMS=$(json_num "$INFO" sm_count)
 GPU_L2=$(json_num "$INFO" l2_bytes)
 DEF_KERN=$(json_str "$INFO" default_kernel)
 DEF_BAND=$(json_num "$INFO" recommended_band_height)
+HAS_TC=$(json_bool "$INFO" has_tensor_cores)
 HAS_MMA=$(json_bool "$INFO" has_mma_m16n8k16)
 HAS_TMA=$(json_bool "$INFO" has_tma_stmatrix)
 HAS_FP8=$(json_bool "$INFO" has_fp8_qmma)
 HAS_AV1_ENC=$(json_bool "$INFO" has_nvenc_av1)
+HAS_HEVC_BF=$(json_bool "$INFO" has_nvenc_hevc_bframes)
 
 {
     printf '# AniRes RTX Benchmark Report (%s)\n\n' "$STAMP"
     printf -- '- **GPU**: %s (`%s`, CC `%s`, `%s` SMs, L2 `%s` B)\n' "$GPU_NAME" "$GPU_ARCH" "$GPU_CC" "$GPU_SMS" "$GPU_L2"
     printf -- '- **Default kernel**: `%s` | **Recommended band height**: `%s`\n' "$DEF_KERN" "$DEF_BAND"
-    printf -- '- **Features**: `mma_m16n8k16=%s` `tma_stmatrix=%s` `fp8_qmma=%s` `nvenc_av1=%s`\n' \
-        "$HAS_MMA" "$HAS_TMA" "$HAS_FP8" "$HAS_AV1_ENC"
+    printf -- '- **Features**: `tensor_cores=%s` `mma_m16n8k16=%s` `tma_stmatrix=%s` `fp8_qmma=%s` `nvenc_av1=%s` `nvenc_hevc_bf=%s`\n' \
+        "$HAS_TC" "$HAS_MMA" "$HAS_TMA" "$HAS_FP8" "$HAS_AV1_ENC" "$HAS_HEVC_BF"
     printf -- '- **Frames per run**: `%s`\n\n' "$FRAMES"
 } > "$MD"
 
@@ -214,7 +216,9 @@ if [[ -n $VIDEO && -r $VIDEO ]]; then
             "$(json_num "$line" fps)" "$(json_str "$line" out)" >> "$MD"
     }
 
-    run_vid hevc_nvenc p4 3 fp16 mp4
+    if [[ $HAS_HEVC_BF == "true" ]]; then
+        run_vid hevc_nvenc p4 3 fp16 mp4
+    fi
     run_vid hevc_nvenc p3 0 fp16 mp4
     if [[ $HAS_AV1_ENC == "true" ]]; then run_vid av1_nvenc p4 3 fp16 mkv; fi
     printf '\n' >> "$MD"
